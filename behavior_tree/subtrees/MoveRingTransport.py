@@ -13,10 +13,15 @@ from rclpy.time import Time
 from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
 from std_msgs.msg import String
 
-from complex_action_client.ring_transport import (
-    kdl_world_model, plan_ring_transport, trajectory_messages,
-)
-from complex_action_client.jtc_motion import controller_snapshot, prepend_hold
+# Defer an optional transport dependency error until this behavior is used.
+_RING_TRANSPORT_IMPORT_ERROR = None
+try:
+    from complex_action_client.ring_transport import (
+        kdl_world_model, plan_ring_transport, trajectory_messages,
+    )
+    from complex_action_client.jtc_motion import controller_snapshot, prepend_hold
+except ImportError as error:
+    _RING_TRANSPORT_IMPORT_ERROR = error
 
 
 class MOVE_RING(py_trees.behaviour.Behaviour):
@@ -27,6 +32,14 @@ class MOVE_RING(py_trees.behaviour.Behaviour):
     """
     def __init__(self, name, left_goal, right_goal, timeout=10.):
         super().__init__(name)
+
+        # Reject only the real ring-transport behavior when its dependency is absent.
+        if _RING_TRANSPORT_IMPORT_ERROR is not None:
+            raise ImportError(
+                "MoveRingTransport requires complex_action_client.ring_transport "
+                "and complex_action_client.jtc_motion"
+            ) from _RING_TRANSPORT_IMPORT_ERROR
+
         self.target = np.r_[left_goal, right_goal]
         self.timeout = timeout
         self.joints = tuple(tuple(f'{prefix}_joint{i}' for i in range(1, 8))

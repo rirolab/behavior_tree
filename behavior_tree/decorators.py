@@ -1,6 +1,26 @@
 import time
 from py_trees.decorators import *
 
+
+class UpdateEffect(Decorator):
+    """Run one state update after the decorated action succeeds."""
+
+    # Store the action child and the state updater owned by the caller.
+    def __init__(self, child, state_update, name=common.Name.AUTO_GENERATED):
+        super(UpdateEffect, self).__init__(name=name, child=child)
+        self.state_update = state_update
+
+    # Forward action status and update state only after success.
+    def update(self):
+        if self.decorated.status != common.Status.SUCCESS:
+            self.feedback_message = self.decorated.feedback_message
+            return self.decorated.status
+
+        status = self.state_update.update()
+        self.feedback_message = self.state_update.feedback_message
+        return status
+
+
 class Loop(Decorator):
     """
     A decorator that loops the node or branch a number of times, or infinitely.

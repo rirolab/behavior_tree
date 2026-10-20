@@ -20,7 +20,12 @@ from riro_srvs.srv import StringGoalStatus
 
 from behavior_tree import decorators
 from behavior_tree.dynamic_behavior_tree import SplinteredReality, get_args, load_topic_list
-from behavior_tree.subtrees import Grnd2Blackboard, PolicyPreload, Status2Blackboard
+from behavior_tree.subtrees import (
+    Grnd2Blackboard,
+    PolicyPreload,
+    Status2Blackboard,
+    UpdateRingState,
+)
 from behavior_tree.utils.parameter_utils import make_string_list
 from behavior_tree.utils.validation_utils import StepValidationResult
 
@@ -338,6 +343,45 @@ class MultiSplinteredReality(SplinteredReality):
                         job.goal = None
                     return
 
+            # Retry the complete reactive action plan until its final goal succeeds.
+            reactive_demo = any(
+                isinstance(step, dict) and bool(step.get("reactive_demo"))
+                for step in goal.values()
+            )
+            if reactive_demo:
+                # Keep a task-wide observer branch for future simulation input.
+                reactive_state_observer = UpdateRingState.OBSERVER(
+                    name="ReactiveStateObserver",
+                )
+
+                # Keep the existing job sequences inside the retry loop.
+                reactive_action_plan = py_trees.composites.Sequence(
+                    name="ReactiveActionPlan",
+                    memory=True,
+                )
+                reactive_action_plan.add_children(task_list)
+                reactive_action_loop = decorators.Loop(
+                    child=reactive_action_plan,
+                    name="ReactiveActionLoop",
+                    n_loop=0,
+                    enable_inf_loop=False,
+                    timeout=-1,
+                    condition=py_trees.common.Status.SUCCESS,
+                )
+
+                # Tick ring observation beside the complete reactive action loop.
+                reactive_task_root = py_trees.composites.Parallel(
+                    name="ReactiveTaskRoot",
+                    policy=py_trees.common.ParallelPolicy.SuccessOnSelected(
+                        children=[reactive_action_loop],
+                        synchronise=False,
+                    ),
+                )
+                reactive_task_root.add_children(
+                    [reactive_state_observer, reactive_action_loop]
+                )
+                task_list = [reactive_task_root]
+
             # Insert policy preload/unload subtrees around the original task steps.
             if policy_preload_enabled and policy_requests:
                 # Insert the preload behaviour directly before the task steps.
@@ -630,6 +674,8 @@ def main(args=None):
             "jobs.drb_nopolicy_dual_grasp_job.Move",
             "jobs.drb_nopolicy_pick_job.Move",
             "jobs.drb_dual_grasp_job.Move",
+            "jobs.drb_dual_grasp_reactive_job.Move",
+            "jobs.drb_pick_reactive_job.Move",
             "jobs.drb_pick_job.Move",
             "jobs.tests.dual_policy_goto_test_job.Move",
             "jobs.tests.real_controller_switch_test_job.Move",
