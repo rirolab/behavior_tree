@@ -13,7 +13,7 @@ from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
 
 from riro_srvs.srv import StringGoalStatus
 from action_msgs.msg import GoalStatus
-from std_msgs.msg import String
+from std_msgs.msg import Bool, Float32, String
 
 import py_trees
 import py_trees_ros
@@ -26,6 +26,7 @@ from tf2_ros.transform_listener import TransformListener
 
 from behavior_tree.subtrees import WM2Blackboard
 from behavior_tree.subtrees import Grnd2Blackboard
+from behavior_tree.subtrees import Terminals2Blackboard
 ## from .subtrees import Status2Blackboard
 from behavior_tree import decorators
 from behavior_tree.utils.validation_utils import collect_blend_validation, validate_goal
@@ -87,6 +88,47 @@ def create_root():
                 qos_profile=py_trees_ros.utilities.qos_profile_unlatched(),
             )
         )
+
+    # Read status, progress, and handover from each arm mixer slot.
+    for slot in ("a", "b"):
+        topic_prefix = f"stream/{slot}"
+        key_prefix = f"arm/{slot}"
+        status_nodes.extend((
+            ToBlackboard(
+                name=f"arm_{slot}_Status2BB",
+                topic_name=f"{topic_prefix}/goal_status",
+                topic_type=GoalStatus,
+                blackboard_variables={
+                    f"{key_prefix}/goal_id": "goal_info.goal_id.uuid",
+                    f"{key_prefix}/goal_status": "status",
+                },
+                qos_profile=py_trees_ros.utilities.qos_profile_unlatched(),
+            ),
+            ToBlackboard(
+                name=f"arm_{slot}_Progress2BB",
+                topic_name=f"{topic_prefix}/progress",
+                topic_type=Float32,
+                blackboard_variables={f"{key_prefix}/progress": "data"},
+                qos_profile=py_trees_ros.utilities.qos_profile_unlatched(),
+            ),
+            ToBlackboard(
+                name=f"arm_{slot}_Handover2BB",
+                topic_name=f"{topic_prefix}/handover",
+                topic_type=Bool,
+                blackboard_variables={f"{key_prefix}/handover": "data"},
+                qos_profile=py_trees_ros.utilities.qos_profile_unlatched(),
+            ),
+        ))
+
+    # Retain terminal statuses after their mixer slots are released.
+    status_nodes.append(
+        Terminals2Blackboard.ToBlackboard(
+            name="Terminals2BB",
+            topic_name="stream/terminals",
+            blackboard_variable="terminals",
+        )
+    )
+
     # ---------------- Root->Priorities- -----------------------
     priorities = py_trees.composites.Selector("Priorities",
                                               memory=False)
