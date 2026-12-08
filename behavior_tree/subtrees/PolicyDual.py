@@ -9,36 +9,25 @@ from riro_srvs.srv import StringGoalStatus
 from . import Policy
 
 
-# Blackboard namespace for the single dual-arm policy node. Mirrors the
-# per-robot "{robot}/goal_id" / "{robot}/goal_status" namespacing used by
-# Move.MOVE, but here a single dual node owns one goal-status channel
-# ("dual_arm_client/goal_status"), so we read from "dual/goal_id" /
-# "dual/goal_status" instead of any per-arm namespace.
+# Both arms share one policy status topic and one blackboard namespace.
 DUAL_NAMESPACE = "dual"
 
 
 class MOVEBYPOLICYDUAL(Policy.MOVEBYPOLICY):
-    """
-    Execute a single dual-arm policy through the dual_arm_client.
+    """Execute one policy for both arms using the supplied command client.
 
-    Near-identical to :class:`Policy.MOVEBYPOLICY` (the request still uses
-    ``action_type == "moveByPolicy"``), except the goal status is read from the
-    shared dual blackboard keys ``dual/goal_id`` / ``dual/goal_status`` rather
-    than the per-robot ``{robot}/goal_id`` / ``{robot}/goal_status`` keys. The
-    ``action_client`` passed in must be the dual service client (a
-    ``riro_srvs/srv/StringGoalStatus`` client on ``dual_arm_client/command``).
+    Read goal status from the tree's shared dual blackboard namespace.
     """
 
     def __init__(self, name, action_client, action_goal=None, timeout=5.0, robot_name=None):
-        """
-        Initialise a dual-arm policy execution behaviour.
+        """Configure the shared dual-arm policy behavior.
 
         Args:
-            name (:obj:`str`): behaviour name.
-            action_client (:class:`~rclpy.client.Client`): dual command client.
-            action_goal (:obj:`dict`): policy command payload.
-            timeout (:obj:`float`): command timeout in seconds.
-            robot_name (:obj:`str`): unused; the dual node is not per-robot.
+            name (:obj:`str`): Behavior name.
+            action_client (:class:`~rclpy.client.Client`): Client used to dispatch the dual-arm policy.
+            action_goal (:obj:`dict`): Policy command payload.
+            timeout (:obj:`float`): Command timeout in seconds.
+            robot_name (:obj:`str` or None): Optional robot namespace passed to the base behavior.
         """
         super(MOVEBYPOLICYDUAL, self).__init__(
             name=name,
@@ -48,11 +37,7 @@ class MOVEBYPOLICYDUAL(Policy.MOVEBYPOLICY):
             robot_name=robot_name,
         )
 
-        # Re-attach the goal-status blackboard client under the fixed "dual"
-        # namespace so current_goal_id()/current_goal_status()/
-        # goal_matches_blackboard() (inherited from Move.MOVE) resolve to
-        # "dual/goal_id" / "dual/goal_status", matching the dual ToBlackboard
-        # writer in multi_dynamic_behavior_tree.create_root().
+        # Read the status from the tree's shared dual namespace.
         self.blackboard = self.attach_blackboard_client(
             name=self.name,
             namespace=DUAL_NAMESPACE,

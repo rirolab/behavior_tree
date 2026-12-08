@@ -40,8 +40,7 @@ _CACHE = {}
 # Where to ask. Absolute, because policy_manager is not in the tree's namespace.
 _DEFAULT_SERVICE = "/policy_manager/get_skill"
 
-# How long one lookup may take. Short: this runs while the tree is being built,
-# the answer is cached per skill, and the fallback is correct if slow.
+# Limit the lookup time while building the tree. Each skill answer is cached.
 _TIMEOUT = 2.0
 
 
@@ -221,11 +220,7 @@ def skill_facts(skill_id):
     try:
         entry = lookup(skill_id)
     except Exception as exc:
-        # Absent or unreachable is not fatal: the caller falls back to the
-        # arm's own init_config, which is what it did before this existed. It is
-        # worth SAYING, though -- the version of this that said nothing had been
-        # returning None for every skill since the merge and no test and no log
-        # noticed.
+        # Log lookup failures once. Callers then use the arm's init_config.
         _log_once(
             "policy skill facts unavailable, so every skill's trained start "
             "pose falls back to the arm's own init_config -- [{}]: {}".format(
@@ -309,14 +304,12 @@ def skill_init_config(skill_id, arm_dof=7):
     if not pose or len(joints) < arm_dof:
         return None
     if len(joints) > arm_dof + 1:
-        # 16-column dual skill: the first seven are the LEFT arm, and this
-        # helper has no way to know which arm is asking.
+        # A dual-arm pose cannot identify which arm requested the start configuration.
         return None
     try:
         return [float(pose[name]) for name in joints[:arm_dof]]
     except (KeyError, TypeError, ValueError):
-        # A pose that does not cover the arm columns is not a pose. Falling
-        # back beats moving to a partially specified one.
+        # Return no pose if an arm joint is missing or invalid.
         return None
 
 

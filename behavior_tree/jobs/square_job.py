@@ -73,9 +73,7 @@ class Move(base_job.BaseJob):
                     "square_job: blend_duration and timeout must be numeric"
                 )
                 return StepValidationResult.REJECT_GOAL
-            # The value no longer sizes anything -- the blend shape is the
-            # mixer's progress threshold now -- but its presence is still what
-            # asks for an overlapped square, so it has to be a sane number.
+            # A positive blend_duration requests overlap. The threshold controls the seam.
             if blend_duration <= 0.0 or timeout <= 0.0:
                 self._node.get_logger().warning(
                     "square_job: blend_duration must be positive"
@@ -171,9 +169,7 @@ class Move(base_job.BaseJob):
                 )
             )
 
-        # Chain the square so each side is admitted once the previous one has
-        # made enough progress. The composite decides only WHEN; the mixer that
-        # owns the controller decides what the two live motions sum to.
+        # Use MoveBlend to dispatch the next side at the progress threshold.
         if enable_blend:
             square = MoveBlend(
                 name="BlendSquare",

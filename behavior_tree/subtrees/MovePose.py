@@ -118,20 +118,20 @@ class MOVES(Move.MOVE):
     def __init__(self, name, action_client, action_goal=None, timeout=1.,
                  check_contact=False, robot_name=None, gripper=None,
                  gripper_ramp_param=None, claim=None, filter_size=None, wait_until_done=False):
-        """
+        """Configure the target and constraints of a straight Cartesian move.
+
         Args:
-            gripper, gripper_ramp_param, claim: exactly as ``MoveJoint.MOVEJ``
-                takes them, and for the same reasons -- a straight move leaves
-                through the same slot, under the same mixer, and a chain file's
-                step states its seam the same way whichever kind it is. None
-                for `gripper` OMITS the column (rule i); `claim` is merged last
-                by ``Move.MOVE._make_command``, so a file's own ramp wins over
-                the node parameter's.
-            filter_size: the width of the moving average trajectory_manager
-                runs over this move's IK samples. None leaves the field out,
-                and the generator then uses its own default of 15 -- which
-                rounds both ENDS of the line. A chain file's straight step
-                sends 1: straightness is the point.
+            name (:obj:`str`): Behavior name.
+            action_client (:class:`~rclpy.client.Client`): Robot command client.
+            action_goal (:obj:`dict`): Pose target with an inline Pose or a blackboard key.
+            timeout (:obj:`float` or callable): Command timeout in seconds.
+            check_contact (:obj:`bool`): Request contact checking from the action client.
+            robot_name (:obj:`str` or None): Optional robot namespace for commands and blackboard keys.
+            gripper (:obj:`float` or None): Optional gripper target for the same motion.
+            gripper_ramp_param (:obj:`str` or None): Live parameter for the gripper ramp fraction.
+            claim (:obj:`dict` or None): Optional mixer fields for the move.
+            filter_size (:obj:`int` or None): Optional filter size passed to the planner.
+            wait_until_done (:obj:`bool`): Disable the elapsed-time watchdog when true.
         """
         super(MOVES, self).__init__(name=name,
                                    action_client=action_client,
@@ -143,28 +143,19 @@ class MOVES(Move.MOVE):
         self.gripper = gripper
         self.gripper_ramp_param = gripper_ramp_param
         self.filter_size = filter_size
-        # Only a blackboard KEY is registered. `behavior_to_pose_goal` already
-        # accepts an inline `geometry_msgs.msg.Pose` -- a chain file's straight
-        # step is a pose written down, with no producer to read it from -- and
-        # handing that object to `register_key` asks the blackboard for a
-        # variable named by a Pose.
+        # Register only blackboard keys. Inline poses already carry the target.
         if not isinstance(self.action_goal['pose'], geometry_msgs.msg.Pose):
             self.blackboard.register_key(key=self.action_goal['pose'], \
                                          access=py_trees.common.Access.READ)
 
-    # The same live read `MOVEJ` makes, and it must be the same one: the
-    # composite that chains this motion reads that parameter live, and two
-    # numbers for one seam is a gripper arriving somewhere nobody stated.
+    # Use the joint move's live gripper-ramp parameter.
     gripper_ramp_fraction = MoveJoint.MOVEJ.gripper_ramp_fraction
 
     def make_command(self, uuid=None, enable_wait=False):
         """
         Export this straight pose move as a complex action client command dictionary.
         """
-        # Beside the goal, not inside it: the goal is the line the planner
-        # plans, and the jaw column is one the planner does not own. Identical
-        # to `MOVEJ.make_command` because it is the same column on the same
-        # trajectory -- cac appends it in `_append_passthrough_columns`.
+        # Send the carried gripper target separately from the Cartesian goal.
         carried = {}
         if self.gripper is not None:
             carried["gripper"] = float(self.gripper)

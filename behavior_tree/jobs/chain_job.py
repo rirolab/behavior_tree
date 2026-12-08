@@ -1,40 +1,7 @@
-"""Run a chain file -- the same file, and the same requests, as the harness.
+"""Build a behavior subtree from a chain file.
 
-A chain file is a task written out step by step (`chain_spec`, and
-CHAIN_FILE_BRIEF for the format). It has one other driver:
-`docs/overlap/harness/merge_chain.py`, which is where the recorded seam numbers
-came from. This job exists so that the behaviour tree runs the file the driver
-runs, and so that the two can be compared line for line rather than by
-argument:
-
-  * ONE loader. The file is parsed, validated and resolved by the `chain_spec`
-    package, which both drivers import -- so a file that runs here runs there,
-    and a file that is refused is refused with the same sentence.
-  * ONE pacing. `chain_spec.pacing` computes each step's duration from how far
-    it travels and how fast the file asks it to go; a job that timed steps its
-    own way would plan a different T and every effective-progress number would
-    differ even where the thresholds matched.
-  * ONE printout. `describe` is printed BEFORE the subtree is inserted and is
-    byte-equal to the driver's, so the first thing in either log is the same
-    table.
-  * ONE result. The `RESULT` line comes from `chain_spec.run_result`.
-
-What this job does NOT do is decide the seams. Every seam in a chain file
-belongs to the step that opens it -- its `threshold` travels with the motion as
-`claim_progress_threshold` and the mixer takes the seam from the incoming
-motion's own claim. The `MoveBlend` here only decides when to DISPATCH, which
-is why it is built with `dispatch_on_start=True` and no live threshold
-parameter: a `ros2 param set /tree overlap_progress_threshold` must not
-silently retune a run whose thresholds are written down in a file.
-
-Nothing here knows the robot. The joint limits and the jaw width a file is
-validated against come from `bt_config`, the hub poses from the containers'
-own `init_pose`, and the gripper column travels only when the file names a
-value. A chain file for a robot with no policy container and no gripper builds
-and runs.
-
-Reference: `subtrees/MoveJoint.py`, `subtrees/Policy.py`, `subtrees/Gripper.py`,
-`subtrees/MoveBlend.py`, `utils/skill_registry_utils.py`.
+Resolve the steps against the active robot and skill configuration. Dispatch
+commands in file order and report the result when the chain ends.
 """
 
 import copy
@@ -57,13 +24,7 @@ from behavior_tree.subtrees.MoveBlend import MoveBlend
 
 
 def _import_chain_spec():
-    """The `chain_spec` package: installed first, else the source tree.
-
-    The same two-step import the harness makes, for the same reason -- the unit
-    gate runs against the checkout rather than an install, and a package found
-    only when someone remembered to `colcon build` is a shared loader in name
-    only.
-    """
+    """Import chain_spec from the install or the source checkout."""
     try:
         import chain_spec                                      # noqa: F401
     except ImportError:
@@ -81,14 +42,7 @@ chain_spec = _import_chain_spec()
 
 
 class ChainJobError(RuntimeError):
-    """A chain this deployment cannot run as written.
-
-    `task` and `steps` carry what the file said about itself where the refusal
-    happened late enough to know it. A refusal is a run that did nothing, and
-    it is reported as one -- `RESULT task=<task> steps=0/<steps>` -- so the
-    refusal ends the run the way a failure does instead of leaving the driver
-    waiting for a line that is never coming.
-    """
+    """Describe a chain the current deployment cannot run."""
 
     def __init__(self, message, task=None, steps=0):
         super(ChainJobError, self).__init__(message)
@@ -97,60 +51,21 @@ class ChainJobError(RuntimeError):
 
 
 def _task_of(path):
-    """A refused file's task name when the file never parsed far enough to say.
-
-    The basename without its suffix, which is what a chain file is called by
-    everywhere else it is named, so the `RESULT` line of a refusal still points
-    at a file rather than at `None`.
-    """
+    """Use the filename when a refused chain has no parsed task name."""
     return os.path.splitext(os.path.basename(str(path or "")))[0] or "unknown"
 
 
-# The file's `composition` and `defer` are the harness's knobs: it SETS the
-# mixer's parameters from them before a run. The tree does not -- a tree that
-# reconfigured the mixer out of a task file would change how every other
-# producer on that arm is composed, for the rest of the session. It reads the
-# running mixer instead and refuses a file that asks for something else, which
-# is the same protection without the reach.
+# Check the requested composition against the running mixer configuration.
 COMPOSITION_PARAM = "mixer_composition"
 
-# The run's dispatch rule, and the run's alone.
-#
-# True (the default, and what every recorded tree run so far did): step N+1 is
-# dispatched the moment step N reaches a slot, so its plan is made and armed
-# while N still moves and the mixer starts it at N's claim. False: step N+1 is
-# dispatched only after step N's TERMINAL, so every seam pays the tick + plan +
-# arm dwell -- which is the sequential baseline the paper defines, "activates
-# the successor after the predecessor completes".
-#
-# A node parameter, like `mixer_composition` and unlike the per-arm pacing: one
-# chain is one composite, and the two dispatch rules are two different runs of
-# the same file, never two arms of one run. A chain FILE may not set it
-# (`load_chain`), for the same reason the mixer's composition is not a file's:
-# a baseline that a task file could switch is a baseline nobody can name.
+# Read the dispatch rule once per chain.
 DISPATCH_PARAM = "chain_dispatch_on_start"
-POLICY_REGISTRY_PARAM = "policy_registry"                 # [C3]
+POLICY_REGISTRY_PARAM = "policy_registry"
 
-# Refuse a chain file whose step after an early-retreating policy states no
-# threshold (REAL_RUN_FOLLOWUPS #5, `chain_spec.load(require_retreat_threshold)`).
-# An arm config key read like the pacing ones, never declared: unset is off,
-# and a deployment that names nothing runs exactly as before -- with the
-# warning line `describe` prints and the one `create_root` logs.
+# Require a retreat threshold after an early-retreating policy when enabled.
 REQUIRE_RETREAT_PARAM = "chain_require_retreat_threshold"
 
-# The per-arm parameters the pacing is read from, and what each is.
-#
-# A chain file states each step's `speed`; the other three numbers are the
-# run's, not the file's, and the harness passes them on its command line
-# (`--timeout`, `--gripper-speed`, `--min-step`). The defaults below are that
-# parser's, so a deployment that sets none of them paces exactly as the driver
-# does with no flags -- and a run that sets them feeds BOTH drivers from one
-# place rather than two.
-#
-# `timeout_scale` is the arm client's own: `moveJoint` divides the requested
-# timeout by it, so the number in the request is wall-clock seconds TIMES the
-# scale. It is read here rather than assumed, since a tree that guessed 0.5 on
-# a robot configured for 1.0 would plan every step at half its length.
+# The arm client divides joint and straight-motion timeouts by timeout_scale.
 PACING_PARAMS = (("chain_timeout", 4.0),
                  ("chain_speed", None),
                  ("chain_gripper_speed", 0.4),
@@ -158,72 +73,42 @@ PACING_PARAMS = (("chain_timeout", 4.0),
 TIMEOUT_SCALE_PARAM = "timeout_scale"
 DEFAULT_TIMEOUT_SCALE = 0.5
 
-# [SEAM27] Hybrid pacing (`docs/overlap/seam27/DESIGN.md` §3, ROUND33). A file
-# that says `defaults.pacing: hybrid` paces its arm steps on the hand at plan
-# time; these per-arm keys are the robot's half of that rule -- the
-# deployment's hand speed, joint cap and floor (`chain_spec.HybridProfile`) --
-# read like the pacing keys above, never declared. `chain_pacing_allowed` is
-# the deployment's switch (DESIGN §3.4): unset is `[joint]`, and a hybrid file
-# is refused by name until a deployment that passed the gates says
-# `[joint, hybrid]`.
+# Hybrid pacing uses the arm's hand speed, joint cap, and duration floor.
+# Deployments allow only joint pacing unless they opt in to hybrid pacing.
 HYBRID_PARAMS = (("chain_hand_speed", 0.20),
                  ("chain_joint_speed_cap", 0.8),
                  ("chain_min_duration", 1.0))
 PACING_ALLOWED_PARAM = "chain_pacing_allowed"
 DEFAULT_PACING_ALLOWED = ("joint",)
-# Where the arm client says whether its planner can pace a hybrid file
-# (`complex_action_client._trajectory_manager_client.PACING_SERVICE_NAME`).
+# Ask the arm client whether its planner supports hybrid pacing.
 PACING_SERVICE = "arm_client/pacing"
 PACING_SERVICE_TIMEOUT = 3.0
 
 
 def _claim_for(step):
-    """The request fields one resolved step carries, or None.
-
-    Exactly what `merge_chain.send_joint` puts in its payload: the step's own
-    seam, and the span a carried gripper column moves over. `plan_from_arm` and
-    the end-handover threshold are added by the builder for the step after a
-    policy, which is the one case where the file's own threshold is not what
-    the motion claims.
-    """
+    """Return the step's optional claim fields for the motion request."""
     claim = {}
     if step.get("threshold") is not None:
         claim["claim_progress_threshold"] = float(step["threshold"])
-    # Only beside a gripper target: a ramp is the span a CARRIED column moves
-    # over, and a step carrying none has nothing to shape. `chain_spec` already
-    # refuses the pairing, so this is the same rule twice on purpose -- the
-    # payload is what cac refuses, and it should not be able to carry one.
+    # Send a gripper ramp only when the step supplies a gripper target.
     if step.get("gripper") is not None:
         if step.get("ramp") is not None:
             claim["passthrough_ramp"] = float(step["ramp"])
         elif step.get("ramp_fraction") is not None:
             claim["passthrough_ramp_fraction"] = float(step["ramp_fraction"])
-    # The out-seam this step GRANTS the next motion, where the file said one.
-    # `threshold` above is what a step claims of its PREDECESSOR; this is the
-    # other direction, and only a gripper step has it -- the mixer holds the
-    # seam out of a gripper step until the jaws are still (rule iii), and on a
-    # RELEASE that wait is the arm standing still through the whole opening.
-    # `chain_spec` refuses it anywhere else and on anything but a release, so
-    # by the time a step reaches here the value is already the file's answer.
+    # Attach the outgoing seam to the gripper step that grants it.
     if step.get("out_at") is not None:
         claim["claim_out_at"] = float(step["out_at"])
     return claim or None
 
 
 def _is_v2(entry):
-    """[C3] Is this skill-facts entry a v2 manifest (`kind: 'v2'`)?"""
+    """Report whether the skill facts came from a v2 manifest."""
     return isinstance(entry, dict) and entry.get("kind") == "v2"
 
 
 class PlanFromPolicy(object):
-    """[C3] The late-bound `plan_from_policy` of the step after a v2 policy.
-
-    Read when that step's request is BUILT (`Move._make_command`): the policy
-    goal's id exists only once the policy was sent, and the successor is
-    dispatched while it runs, so the id is there by then. None (left out of
-    the request) if the policy has not been sent -- the successor then plans
-    as it would after any motion.
-    """
+    """Resolve the predecessor's policy goal ID when the successor is sent."""
 
     def __init__(self, policy, at_s, skill_id, digest):
         self.policy = policy
@@ -240,15 +125,7 @@ class PlanFromPolicy(object):
 
 
 def _v2_switch(entry, step):
-    """[C3] A v2 policy step's switch: the manifest's, or the chain's
-    `switch_at_s` on that step (`Manifest.switch` checks it is inside the
-    episode).
-
-    [C3c] Only from the manifest itself (`manifest_facts`, the tree's
-    `policy_registry`). Facts policy_manager's `get_skill` served for a v2
-    skill are not one -- a tree started without the registry -- and used to
-    fail here as `'str' object has no attribute 'switch'` (ROUND36 Opus
-    deviation 1); refused now, saying what to set."""
+    """Read the v2 switch time from the manifest or a validated step override."""
     manifest = entry.get("manifest")
     if not hasattr(manifest, "switch"):
         raise ValueError(
@@ -260,35 +137,17 @@ def _v2_switch(entry, step):
 
 
 def _claim_after_policy(claim, step, previous, facts, policy=None):
-    """`_claim_for`, plus what the step AFTER a policy carries.
+    """Resolve the claim for a step that follows a policy.
 
-    Its seam is not the file's own threshold but the POLICY's:
-    `end_handover.progress_threshold` is where that policy said its next motion
-    may open, and `plan_from_arm` says this motion is meant to start under it
-    -- planned from the measured arm now, because a policy's endpoint is not
-    knowable in advance. Under the delta composition that origin cancels out of
-    the endpoint (ROUND15 §7).
-
-    ... unless THIS step states one. The container's number is the right answer
-    for a step that asked for nothing, and only then: a file that names a
-    threshold here has said what it wants, and `threshold_explicit` is what
-    tells that apart from a value inherited from `defaults` (they can be the
-    same number). `plan_from_arm` is about WHERE this motion starts, not about
-    its claim, so it holds either way.
-
-    Shared by the joint retreat and the straight one rather than written twice:
-    the rule is about the POLICY before the step, and says nothing about how
-    the step that follows moves.
+    A v1 successor plans from the measured arm. Its explicit threshold takes
+    precedence over the policy's handover threshold. A v2 successor plans
+    from the policy window at its switch time.
     """
     if previous is None or previous["kind"] != "policy":
         return claim
     entry = facts.get(previous["skill_id"])
     if _is_v2(entry):
-        # [C3] Time-based switching (container PLAN §5). The seam opens at the
-        # manifest's `at_s` (or the chain's `switch_at_s`) as a fraction of
-        # the policy's episode; a threshold the file writes here is not read
-        # (warned at build, refused from C5). The plan starts where the
-        # policy's window will be then (`plan_from_policy`), not at the arm.
+        # Plan from the v2 policy window rather than the measured arm.
         if not previous.get("early_retreat") or not step.get(
                 "early_retreat", True):
             return claim
@@ -329,54 +188,18 @@ def _inline_pose(values):
 
 
 def chain_timeouts(resolved, args, scale, origin, gripper_origin, trace=None):
-    """What each step's request asks for as its `timeout`, in the file's order.
+    """Return the request timeout for each resolved step in file order.
 
-    ONE pacing, which is the whole reason `chain_spec.pacing` is a package
-    rather than a function in a driver: `schedule_with_speeds` decides each
-    step's WALL-CLOCK duration from how far it travels and how fast the file
-    asks it to go, and the number that goes in the request is that duration
-    times `timeout_scale`, since the arm client divides by it on the way in
-    (`Pacer.requested`). Both drivers compute it from the same inputs, so both
-    plan the same T and every claim describes the same closure.
-
-    A step that FOLLOWS a policy is not paced here: a policy ends where it ends,
-    so the distance is unknown until that step is dispatched. Those get a
-    callable, which reads the arm at dispatch and answers then -- the same
-    reading `chain_spec.Pacer` makes at the same moment. Without a `trace` to
-    read there is nothing to measure and they fall back to the fixed timeout,
-    said out loud by the caller rather than silently.
-
-    A policy step gets None: it takes as long as its episode takes, and its
-    own timeout is the skill's.
-
-    THE UNIT, and it is not the same on both paths. `moveJoint` divides the
-    requested timeout by `timeout_scale` (trajectory_manager does it, once), so
-    an arm step asks for its wall-clock duration TIMES the scale. A GRIPPER step
-    does not go through a planner at all: `gripperGotoPosViaArm` builds the
-    trajectory itself and spans exactly the seconds it is handed
-    (`_action_functions.py`). Scaling that one would make the jaws move at half
-    their length -- measured: 0.984 s against the other driver's 1.825 s for the
-    same jaw travel of the same file, because that driver sends its gripper
-    steps as `moveJoint` and never meets this path. So the conversion happens
-    per step, here, where both units are in view, and nowhere else.
+    Scale joint and straight-motion durations by timeout_scale. The gripper
+    client takes unscaled seconds. Policy steps keep their own timeout.
+    Measure the origin at dispatch if the preceding step has no joint endpoint.
     """
     timings = chain_spec.schedule_with_speeds(
         resolved, origin, gripper_origin, args, scale)
     out = []
     for step, (duration, _reason, measured) in zip(resolved, timings):
         if step["kind"] == "straight":
-            # Not paced from a distance at all: the file states the wall-clock
-            # span of the line, and `chain_spec.pacing` has nothing to measure
-            # -- it measures joint travel, and this step names no joint value.
-            # Times the scale for the same reason a prim's is: `movePoseStraight`
-            # and `moveJoint` share `_timeout_from_command`, which divides by
-            # `timeout_scale` once, so both ask in the same unit.
-            #
-            # The step AFTER a run of these is measured at dispatch, which
-            # falls out of `schedule_with_speeds` treating a non-prim as a step
-            # whose endpoint it cannot know. That is the right answer here too:
-            # where a straight line ends in JOINT space is the planner's IK
-            # answer and is not in the file.
+            # Measure the joint origin at dispatch after a Cartesian step.
             out.append(float(step["duration"]) * scale)
         elif step["kind"] != "prim":
             out.append(None)
@@ -391,26 +214,11 @@ def chain_timeouts(resolved, args, scale, origin, gripper_origin, trace=None):
 
 def chain_hybrid(resolved, profile, scale, origin, gripper_origin,
                  trace=None, fixed=4.0):
-    """[SEAM27] `(timeouts, paces)` for a hybrid file, in the file's order.
+    """Return the request timeouts and pace fields for a hybrid chain.
 
-    The same bookkeeping as `chain_timeouts` -- the origin of each step, the
-    unit of each kind -- through `chain_spec.schedule_hybrid`. What differs is
-    what the request says:
-
-      * an ARM step's `timeout` is the FALLBACK, `chain_spec.hybrid_fallback`:
-        the joint-cap term from this driver's origin, which an old
-        trajectory_manager that ignores the pace fields runs (ROUND33 §1-2).
-        Times the scale, like any arm request;
-      * its pace fields (`chain_spec.pace_fields`) are the rule itself, which
-        trajectory_manager applies from ITS origin at plan time;
-      * a step after a policy (or a line) is measured at dispatch, as today:
-        the timeout AND the jaw term are callables reading the arm then --
-        the `_measured_timeout` pair ROUND33 §1-6 keeps;
-      * a gripper-only step keeps today's rule and unit (seconds, unscaled),
-        and a line whose `duration` the file states is paced by it as today.
-        Neither carries pace fields.
-
-    `paces[i]` is the dict of request fields for step i, or None.
+    Arm steps carry a scaled joint-cap fallback. The planner applies the pace
+    fields using its own origin. After an unknown endpoint, measure the origin
+    and jaw term at dispatch. Straight and jaw-only steps have no pace fields.
     """
     timings = chain_spec.schedule_hybrid(
         resolved, origin, gripper_origin, profile, scale)
@@ -439,16 +247,7 @@ def chain_hybrid(resolved, profile, scale, origin, gripper_origin,
 
 
 def _measured_hybrid(step, pace, scale, trace, fixed):
-    """[SEAM27] The dispatch-time pair of a hybrid step whose origin is
-    measured: `(timeout callable, jaw-term callable)`.
-
-    The timeout is `chain_spec.hybrid_fallback` from the arm as it is when the
-    request is built; the jaw term is the measured jaw's travel to this step's
-    target -- the one number of the rule trajectory_manager cannot know, since
-    a policy ends holding where it holds (ROUND33 §1-6). Neither raises inside
-    a tick: no trace, or a pose of the wrong width, is the fixed timeout and no
-    jaw term, which is what this step had before it was paced at all.
-    """
+    """Build the timeout and jaw-term callbacks for a measured hybrid step."""
     target = step.get("target")
 
     def jaw():
@@ -506,36 +305,20 @@ def _last_stamp(child, attribute):
 
 
 def _measured_timeout(step, args, scale, trace):
-    """The dispatch-time pacing of one step that follows a policy.
-
-    A callable, evaluated when the step is actually sent: `chain_spec.Pacer`
-    does exactly this for the other driver -- read the arm, measure the
-    distance from there, and hand `step_duration` the step's own speed.
-
-    Always an arm step, so always the scaled unit: `chain_spec` refuses a
-    gripper step straight after a policy (it would hold the arm at a pose
-    nobody knows yet), which is the only way one could arrive here.
-    """
+    """Compute the next step's timeout from the arm pose at dispatch."""
     fixed = float(args.timeout)
 
     def resolve():
         try:
             return _paced()
         except Exception:
-            # This runs inside a tick, at the moment the request is built. A
-            # raise here would take the tree down over a pacing number, so the
-            # fixed timeout stands in -- the value this step had before it was
-            # paced at all.
+            # Use the fixed timeout if dispatch-time pacing cannot be computed.
             return fixed
 
     def _paced():
         here = None if trace is None else trace.current_config()
         if here is None or len(here) != len(step["target"]):
-            # Nothing measured, or a pose of the wrong width: the fixed
-            # timeout, which is what this step had before it was paced at all.
-            # Visible in the run either way -- the plan the mixer describes
-            # carries this number as its closure -- and the job already said
-            # so once when it built the chain from a cold trace.
+            # Use the fixed timeout when the measured pose is missing or has the wrong width.
             return fixed
         grip = None if trace is None else trace.current_gripper()
         local = args
@@ -555,29 +338,27 @@ def _measured_timeout(step, args, scale, trace):
 def build_children(resolved, action_client, policy_action_client,
                    robot_name=None, timeout=4.0, facts=None, timeouts=None,
                    paces=None):
-    """The behaviours for one resolved chain, in the file's order.
+    """Build one behavior for each resolved step.
 
-    `facts` maps skill id -> the container's §4 entry, so the step AFTER a
-    policy can carry that policy's `end_handover`. Passed in rather than looked
-    up here, because the caller has already asked for it to resolve the hubs
-    and asking twice would be two answers to one question.
+    Args:
+        resolved (:obj:`list`): Resolved chain steps in file order.
+        action_client (:class:`~rclpy.client.Client`): Arm command client.
+        policy_action_client (:class:`~rclpy.client.Client` or None): Command client for policy steps.
+        robot_name (:obj:`str` or None): Robot namespace for status lookup.
+        timeout (:obj:`float`): Default request timeout in seconds.
+        facts (:obj:`dict` or None): Policy skill facts keyed by skill ID.
+        timeouts (:obj:`list` or None): Optional request timeouts or dispatch-time callbacks.
+        paces (:obj:`list` or None): Optional hybrid pacing fields indexed by step.
 
-    `timeouts` is `chain_timeouts` for this chain, one entry per step: the
-    file's pacing. None leaves every step at the job's fixed `timeout`, which
-    is what a caller with no deployment to read from gets.
-
-    [SEAM27] `paces` (a hybrid file, `chain_hybrid`): per step the pace fields
-    an arm step's request carries, merged into its claim -- the claim is
-    already where a motion's own request fields ride (`Move._make_command`),
-    callables included. None for a joint file, whose requests are unchanged.
+    Returns:
+        :obj:`list`: Behavior subtrees in chain order.
     """
     facts = facts or {}
     children = []
     previous = None
-    policy = None          # [C3] the MOVEBYPOLICY of the last policy step
+    policy = None  # Track the preceding policy behavior for the next step.
     for index, step in enumerate(resolved):
-        # The step's own paced timeout, or the fixed one where nothing paced
-        # it. A policy's timeout is its episode's and is not paced here.
+        # Use the paced timeout when available. Policies use their own timeout.
         paced = None if timeouts is None else timeouts[index]
         step_timeout = timeout if paced is None else paced
         pace = None if paces is None else paces[index]
@@ -588,21 +369,13 @@ def build_children(resolved, action_client, policy_action_client,
             goal = {"skill_id": skill_id, "timeout": timeout}
             switch = None
             if _is_v2(entry):
-                # [C3] The manifest edition the tree built with (the runner
-                # refuses another), the chain's switch override, and the
-                # switch the dispatch rule reads.
+                # Pass the manifest digest and the resolved switch settings to the runner.
                 goal["manifest"] = entry.get("digest")
                 if step.get("switch_at_s") is not None:
                     goal["switch_at_s"] = float(step["switch_at_s"])
                 switch = _v2_switch(entry, step)
                 handover = None
-            # The claim this step states, in the REQUEST. A policy's seam used
-            # to be the container's `claim_progress_threshold` whatever the file
-            # said: the file's number was read, printed by `describe`, and then
-            # dropped on the way to the mixer, so a chain asking for 1.0 -- the
-            # no-overlap baseline -- still opened a 0.98 seam. The claim belongs
-            # to the request because a container serves many chains and a node
-            # parameter mutated around a run belongs to none of them.
+            # Send the step's threshold with the policy request.
             if step.get("threshold") is not None:
                 goal["claim_progress_threshold"] = float(step["threshold"])
             child = Policy.create_subtree(
@@ -616,41 +389,21 @@ def build_children(resolved, action_client, policy_action_client,
             child.name = step["label"]
             policy = child.children[0] if child.children else None
         elif step["gripper_only"]:
-            # The jaws' own step: their own client, their own barrier. Never
-            # overlapped INTO -- `Gripper.GOTO` says so itself -- and the seam
-            # OUT of it is the NEXT step's threshold, which the file may lower.
-            #
-            # It carries its claim like every other step. On a wiring where the
-            # jaws are a column of the arm controller the motion goes out
-            # through a slot, and a step that arrived there with no claim was
-            # described by the mixer's node default (0.70) instead of the
-            # file's 1.0 -- the seam the file says nothing may overlap into.
-            #
-            # `enable_wait=False`, as the other driver sends every step: a call
-            # that returns only once the jaws have arrived holds the plan gate
-            # for the length of the jaw motion, so the successor's plan would
-            # start after this step rather than during it.
+            # Dispatch the gripper step with its own claim and unscaled timeout.
+            # Use the next step's threshold for the seam out of the gripper step.
             child = Gripper.GOTO(
                 name=step["label"], action_client=action_client,
                 action_goal=step["gripper"], timeout=step_timeout,
                 robot_name=robot_name, claim=_claim_for(step),
                 enable_wait=False)
         elif step["kind"] == "straight":
-            # A Cartesian line for the tool. Everything around the goal is a
-            # prim's: the same claim, the same carried jaw column, the same
-            # after-a-policy rule, the same slot -- `movePoseStraight` leaves
-            # through `_dispatch_arm_trajectory` exactly as `moveJoint` does,
-            # kind-agnostic, so a straight step rides the mixer with its claim
-            # like any other motion. What differs is the goal and its pacing.
+            # Send the Cartesian line with the same claim fields as a joint motion.
             child = MovePose.MOVES(
                 name=step["label"], action_client=action_client,
                 action_goal={"pose": _inline_pose(step["pose"])},
-                # The same omission rule: no field at all where the file names
-                # no target, which is what keeps a grip across the step.
+                # Omit an unspecified gripper target to maintain the current grip.
                 gripper=step.get("gripper"),
-                # The file's, and a chain file's straight step says 1 -- the
-                # generator's own default of 15 rounds both ends of the line,
-                # which is the thing this kind exists to avoid.
+                # Use the step's filter size. A size of 1 leaves the line ends unrounded.
                 filter_size=step.get("filter_size"),
                 timeout=step_timeout, robot_name=robot_name,
                 claim=_with_pace(_claim_after_policy(
@@ -662,12 +415,7 @@ def build_children(resolved, action_client, policy_action_client,
             child = MoveJoint.MOVEJ(
                 name=step["label"], action_client=action_client,
                 action_goal=list(step["target"]),
-                # ONLY when the file names a value. No field at all is the
-                # omission rule: the sink holds an omitted column at its last
-                # command and the mixer hands it to whichever source does have
-                # a target, which a here-to-here target cannot say. `gripper:
-                # hold` resolves to None here, and that is what keeps a grip
-                # across the retreat.
+                # Omit the gripper target when the step has no jaw command.
                 gripper=step.get("gripper"),
                 timeout=step_timeout, robot_name=robot_name, claim=claim)
         children.append(child)
@@ -679,15 +427,7 @@ _PACING_CLIENT = {}
 
 
 def _ask_pacing(robot_name, timeout=PACING_SERVICE_TIMEOUT):
-    """[SEAM27] `(yes, sentence)`: does this arm's client confirm hybrid
-    pacing with its trajectory_manager? (`arm_client/pacing`, a Trigger.)
-
-    On a node of its own with its own executor, the way
-    `skill_registry_utils._client_lookup` asks policy_manager: this runs while
-    the tree builds a chain, inside the tree's own executor, and spinning that
-    from its own callback would deadlock. Made only when a hybrid file is
-    loaded, so a deployment that never runs one has no such node.
-    """
+    """Query the arm client's pacing service on a separate ROS node."""
     import rclpy
     from rclpy.executors import SingleThreadedExecutor
     from std_srvs.srv import Trigger
@@ -722,8 +462,7 @@ def _ask_pacing(robot_name, timeout=PACING_SERVICE_TIMEOUT):
 
 
 def _with_pace(claim, pace):
-    """[SEAM27] A claim with an arm step's pace fields added, or the claim
-    as it was when there are none (a joint file: the same object)."""
+    """Add hybrid pace fields to the claim when the step has them."""
     if not pace:
         return claim
     merged = dict(claim or {})
@@ -734,24 +473,10 @@ def _with_pace(claim, pace):
 def build_chain_root(resolved, action_client, policy_action_client,
                      robot_name=None, timeout=4.0, facts=None, name="Chain",
                      timeouts=None, dispatch_on_start=True, paces=None):
-    """One `MoveBlend` over the whole file.
+    """Build a MoveBlend for the complete chain.
 
-    `dispatch_on_start` is the RUN's, read off the node parameter
-    `chain_dispatch_on_start` and passed in here; it is never a chain file's
-    and never a live `dispatch_param`, so a written-down run cannot change
-    rules halfway through. True (the default) is what the harness driver does
-    -- step N+1 dispatched as soon as N has reached a slot, its plan paid while
-    N still moves, the mixer starting it at the claim -- and reproduces every
-    tree run recorded so far. False is the paper's sequential baseline: at
-    threshold 1.0 nothing but step N's terminal admits step N+1
-    (`default_ready_for_successor`), so every seam pays the tick + plan + arm
-    dwell. The class default stays False, which is why this is passed
-    explicitly in both directions.
-
-    The composite's own `progress_threshold` is retired to dispatch-only: every
-    seam in a chain file is the claim of the motion that opens it. It is left at
-    1.0 and given no `threshold_param`, so nothing retunes a written-down run
-    from the command line.
+    Use the run's dispatch rule throughout the chain. A disabled rule waits
+    for each step's terminal before sending the next step.
     """
     root = MoveBlend(name=name, progress_threshold=1.0,
                      dispatch_on_start=bool(dispatch_on_start),
@@ -764,61 +489,49 @@ def build_chain_root(resolved, action_client, policy_action_client,
 
 
 class Move(base_job.BaseJob):
-    """The job handler: one goal naming a chain file, one subtree."""
+    """Build a subtree from a chain file for one robot.
+
+    A chain grounding step uses primitive_action set to chain and supplies chain_file.
+
+    The optional side field chooses the side used to resolve poses in the file.
+    """
 
     def __init__(self, node):
         super(Move, self).__init__(node)
         self.init_blackboard_parameters()
-        # The run's dispatch rule exists as a parameter even when no params
-        # file names it, so `ros2 param set /tree chain_dispatch_on_start
-        # false` reaches a stack that was brought up without it -- the reason
-        # the entry points declare `overlap_dispatch_on_start`. The tree node
-        # declares its parameters from its overrides
-        # (`multi_dynamic_behavior_tree.py:211`), so a params file that states
-        # it has already declared it and this is a no-op; nothing here changes
-        # a value.
+        # Declare the run's dispatch rule for launch files and live parameter writes.
         try:
             if not node.has_parameter(DISPATCH_PARAM):
                 node.declare_parameter(DISPATCH_PARAM, True)
         except Exception:
-            # A node double with no parameter API, or a declaration that lost
-            # a race with the entry point's. Either way the READ below answers
-            # True when nothing is declared, which is this switch's default.
+            # A node without the parameter API uses the default dispatch rule.
             pass
-        # [C3] The v2 policy registry the tree reads manifests from
-        # (`skill_registry_utils.configure_from_node`); '' is none. Declared
-        # here so a stack that names none still answers for it.
+        # Declare the optional v2 policy registry path.
         try:
             if not node.has_parameter(POLICY_REGISTRY_PARAM):
                 node.declare_parameter(POLICY_REGISTRY_PARAM, "")
         except Exception:
             pass
-        # What the run needs to answer for itself when it ends. Set at build
-        # time, read by `post_tick`.
+        # Store chain details for post_tick result reporting.
         self._task = None
         self._steps = 0
         self._started_at = None
         self._reported = False
         self._gripper_in_file = False
-        # The file's OPEN value (`defaults.gripper_open`), or None where it
-        # declares none: what the verdict's release is opening toward.
+        # Use the configured open target to identify the gripper release.
         self._gripper_open = None
         self._root = None
         self._resolved = []
         self._timeouts = None
         self._pacing = None
         self._trace = None
-        # One trace per arm, subscribed NOW rather than at goal time: the first
-        # thing a chain needs from it is where the arm is, and a subscription
-        # created in the same call that reads it has heard nothing yet.
+        # Subscribe at setup so the first goal can read the current arm pose.
         self._traces = {}
         for robot_name in (getattr(node, "robot_names", None) or [None]):
             trace = self.build_trace(robot_name)
             if trace is not None:
                 self._traces[robot_name] = trace
-        # [C3] Each arm's v2 runner says, per goal that ran, when its
-        # successor actually started (`~/switch`, latched): the RESULT line's
-        # `switch_at`. goal hex -> that JSON.
+        # Record each v2 runner's switch event by goal ID for the result.
         self._switches = {}
         self._switch_subs = []
         for robot_name in (getattr(node, "robot_names", None) or []):
@@ -835,8 +548,7 @@ class Move(base_job.BaseJob):
                 QoSProfile(depth=10, reliability=QoSReliabilityPolicy.RELIABLE,
                            durability=QoSDurabilityPolicy.TRANSIENT_LOCAL)))
         except Exception:
-            # A node double without subscriptions: no switch is ever heard,
-            # and `switch_at` says none.
+            # Skip switch events when the node has no subscription API.
             pass
 
     def _on_switch(self, msg):
@@ -874,6 +586,14 @@ class Move(base_job.BaseJob):
     # Goal handling
 
     def acceptable_step(self, step):
+        """Check whether this job can handle the chain step.
+
+        Args:
+            step (:obj:`dict`): One step from the grounding plan.
+
+        Returns:
+            :obj:`bool`: Whether the action is chain and the robot count is valid.
+        """
         if step.get("primitive_action") != "chain":
             return False
         if not self.check_robot_count(step, num_robot_required=1):
@@ -881,6 +601,14 @@ class Move(base_job.BaseJob):
         return True
 
     def validate_step(self, step):
+        """Check that a chain step supplies a file.
+
+        Args:
+            step (:obj:`dict`): One step from the grounding plan.
+
+        Returns:
+            :class:`StepValidationResult`: Accept, reject, or ignore the step for this job.
+        """
         if not self.acceptable_step(step):
             return StepValidationResult.NOT_APPLICABLE
         if bool(step.get("chain_file")):
@@ -888,6 +616,11 @@ class Move(base_job.BaseJob):
         return StepValidationResult.REJECT_GOAL
 
     def incoming(self, msg):
+        """Store a grounding plan that contains a chain step.
+
+        Args:
+            msg (:class:`~std_msgs.msg.String`): Grounding message with a JSON plan in data.
+        """
         if self.goal:
             self._node.get_logger().error(
                 "chain_job: rejecting new goal, previous still in the pipeline")
@@ -927,29 +660,17 @@ class Move(base_job.BaseJob):
                 "chain_job: {} states {} lower joint limits and {} upper "
                 "ones".format(robot_name or "the tree", len(lower), len(upper)))
         limits = [(float(lo), float(hi)) for lo, hi in zip(lower, upper)]
-        # None is a statement: this deployment passes no gripper column through
-        # the mixer, and a file naming a gripper target is then refused by name
-        # rather than checked against a range nothing would carry.
+        # An unset gripper limit means the arm has no gripper column.
         width = self._read_optional_config(robot_name, "gripper_limit")
         width = tuple(float(v) for v in width) if width else None
         return limits, width
 
     def pacing_for(self, robot_name):
-        """`(PacingArgs, timeout_scale)` for this arm.
-
-        The four numbers `chain_spec.step_duration` reads, and the scale the
-        request is expressed in. Each is optional and each default is the other
-        driver's own (`merge_chain.py`'s parser), so a deployment that states
-        none of them paces exactly as that driver does with no flags -- and a
-        run that states them hands both drivers one set of numbers instead of
-        two.
-        """
+        """Read this arm's pacing inputs and request timeout scale."""
         values = {}
         for key, fallback in PACING_PARAMS:
             value = self._read_optional_config(robot_name, key)
-            # `chain_speed` unset is not a number but a statement -- "pace
-            # every step at the fixed timeout" -- which is what `--speed`
-            # unset means to the other driver, so None survives as None.
+            # An unset chain_speed uses a fixed timeout.
             values[key] = fallback if value is None else float(value)
         args = chain_spec.PacingArgs(
             timeout=values["chain_timeout"],
@@ -958,8 +679,7 @@ class Move(base_job.BaseJob):
             min_step=values["chain_min_step"])
         scale = self._read_optional_config(robot_name, TIMEOUT_SCALE_PARAM)
         if scale is None:
-            # The arm client's number, and a wrong guess at it paces every step
-            # of the run wrong -- so it is said, not swallowed.
+            # Warn when using the default arm-client timeout scale.
             self._node.get_logger().warning(
                 "chain_job: {} states no {}; pacing this chain at {} , which "
                 "is what the arm client's own parameter defaults to. A "
@@ -976,9 +696,7 @@ class Move(base_job.BaseJob):
         return args, scale
 
     def hybrid_for(self, robot_name, args):
-        """[SEAM27] This arm's `chain_spec.HybridProfile`: the hand speed,
-        joint cap and floor from its config (`HYBRID_PARAMS`), the jaw speed and
-        the jaw step's floor from the same keys today's pacing reads."""
+        """Build this arm's hybrid pacing profile from its configured limits."""
         values = {}
         for key, fallback in HYBRID_PARAMS:
             value = self._read_optional_config(robot_name, key)
@@ -996,8 +714,7 @@ class Move(base_job.BaseJob):
                 robot_name or "the tree", err))
 
     def pacing_allowed(self, robot_name):
-        """[SEAM27] The pacing rules this deployment lets a chain file ask
-        for (`chain_pacing_allowed`); `[joint]` unless it says otherwise."""
+        """Read the pacing modes allowed by this deployment. Default to joint pacing."""
         value = self._read_optional_config(robot_name, PACING_ALLOWED_PARAM)
         if value is None:
             return list(DEFAULT_PACING_ALLOWED)
@@ -1009,15 +726,7 @@ class Move(base_job.BaseJob):
     _pacing_answer = staticmethod(_ask_pacing)
 
     def check_pacing(self, spec, robot_name):
-        """[SEAM27] Refuse a hybrid file this deployment may not run.
-
-        Two gates, both before anything is built (ROUND33 §1-2, DESIGN §3.4):
-        the deployment's switch (`chain_pacing_allowed`), and the arm client's
-        own word that its trajectory_manager plans hybrid requests
-        (`arm_client/pacing`) -- a bt.yaml list alone would let a newer tree
-        drive an older planner, which would run the fallback timeout. A joint
-        file is not asked about at all.
-        """
+        """Reject hybrid pacing unless the deployment and arm client both allow it."""
         mode = chain_spec.pacing_of(spec)
         if mode == chain_spec.PACING_JOINT:
             return
@@ -1075,13 +784,7 @@ class Move(base_job.BaseJob):
             command_topic="{}/overlap_mixer/command_state".format(namespace))
 
     def mixer_composition(self):
-        """The composition the running mixer is configured for, or None.
-
-        Read, never set. `composition` and `defer` in a chain file are the
-        harness's knobs -- it writes them onto the mixer's parameters before a
-        run -- and a tree that did the same would change how every other
-        producer on that arm is composed for the rest of the session.
-        """
+        """Read the configured mixer composition, or None if it is unavailable."""
         try:
             value = self._node.get_parameter(COMPOSITION_PARAM).value
         except Exception:
@@ -1089,19 +792,7 @@ class Move(base_job.BaseJob):
         return None if value in (None, "") else str(value)
 
     def dispatch_on_start(self):
-        """The run's dispatch rule, off `chain_dispatch_on_start`. True unset.
-
-        Read the way `mixer_composition` is -- a node parameter, straight off
-        the node -- and not through the blackboard: the per-arm keys are the
-        robot's (limits, joint names, pacing), and this one is the RUN's. A
-        deployment that declares nothing gets True, which is what every tree
-        run recorded so far did.
-
-        A string is accepted because a parameter set from a shell
-        (`-p chain_dispatch_on_start:=false`) can arrive as one, and `bool("0")`
-        is True -- the one spelling that would silently keep the dwell out of a
-        run asked for with the dwell in it.
-        """
+        """Read the run's chain_dispatch_on_start parameter. Default to true."""
         try:
             value = self._node.get_parameter(DISPATCH_PARAM).value
         except Exception:
@@ -1127,21 +818,13 @@ class Move(base_job.BaseJob):
         return bool(value)
 
     def check_composition(self, spec):
-        """Refuse a file whose `composition` is not what the mixer is running.
-
-        Not a warning. The composition decides what a seam IS -- `delta` blends
-        the incoming motion's own increments in, a cross-fade weights two
-        absolute streams -- so a run whose file says one and whose mixer does
-        the other is a measurement of neither.
-        """
+        """Reject a chain whose composition differs from the configured mixer."""
         wanted = (spec.get("defaults") or {}).get("composition")
         if wanted is None:
             return
         running = self.mixer_composition()
         if running is None:
-            # Nothing to compare against: the tree cannot read another node's
-            # parameters directly, and a deployment that does not mirror it
-            # here gets the file's word for it, said out loud.
+            # Use the file's composition if the deployment provides no mixer setting.
             self._node.get_logger().warning(
                 "chain_job: the file asks for composition '{}' and this tree "
                 "cannot see the mixer's ({} unset); running anyway"
@@ -1158,14 +841,18 @@ class Move(base_job.BaseJob):
     # Build
 
     def load_chain(self, path, robot_name, side="r"):
-        """`(spec, resolved, facts)` for one chain file.
+        """Load and validate a chain against the robot and policy configuration.
 
-        The hubs resolve from the CONTAINERS' `init_pose`, through
-        `skill_facts` -- the same registry answer the driver reads, never a
-        pose written in a yaml beside a container that loaded something else.
+        Args:
+            path (:obj:`str`): Path to the chain YAML.
+            robot_name (:obj:`str` or None): Robot namespace to read limits and pacing settings from.
+            side (:obj:`str`): Side used to resolve poses in the chain.
+
+        Returns:
+            A tuple with the parsed specification, resolved steps, and facts keyed by skill ID.
         """
         limits, width = self.limits_for(robot_name)
-        # [C3] The policy registry this tree reads v2 manifests from.
+        # Read v2 skill facts from the configured policy registry.
         skill_registry_utils.configure_from_node(self._node)
         spec = chain_spec.load(
             path, side, limits, width,
@@ -1173,13 +860,7 @@ class Move(base_job.BaseJob):
                 robot_name),
             v2_skills=skill_registry_utils.v2_skill_ids())
         if "dispatch_on_start" in (spec.get("defaults") or {}):
-            # One RUN, one dispatch rule. The rule itself is the run's, on the
-            # node parameter `chain_dispatch_on_start` (`DISPATCH_PARAM`); what
-            # a file may not do is set it, because a file that could turn the
-            # dwell back on would be a second baseline appearing in a task
-            # file, under a name only that file uses. The sentence below is
-            # left word for word: it is what the refusal has always said, and
-            # what it says of a FILE is still true.
+            # Read the run's dispatch rule and reject overrides in the chain file.
             raise ChainJobError(
                 "chain_job: `defaults.dispatch_on_start` is not a chain file's "
                 "to set. A chain is dispatched early, always -- what the file "
@@ -1203,30 +884,17 @@ class Move(base_job.BaseJob):
         try:
             resolved = chain_spec.resolve(spec, init_poses)
         except chain_spec.ChainSpecError as err:
-            # The file parsed and its steps counted; what failed is resolving
-            # one of them. The error is ANNOTATED and re-raised rather than
-            # wrapped, so the refusal can be reported as `steps=0/<n>` rather
-            # than as `0/0` -- the difference between "this eight-step chain
-            # did nothing" and "there was no chain" -- without changing the
-            # type a caller catches. `chain_spec` raises `ChainSpecError` and
-            # that is what `load_chain` has always raised for a file it could
-            # not resolve; wrapping it in a `ChainJobError` broke the callers
-            # that name the type (`test_fr3_chain.py`, two cases).
+            # Attach the parsed task and step count to resolution errors for reporting.
             err.task = spec.get("task")
             err.steps = len(spec["steps"])
             raise
         return spec, resolved, facts
 
     def check_v2_steps(self, spec, facts):
-        """[C3] The rules of a chain over v2 skills (container PLAN §5.5).
+        """Check that v2 switches stay within the episode and permit early retreat.
 
-        Refused: a policy step with `early_retreat: true` on a skill whose
-        manifest says `switch.early_retreat: false` (its switch is declared,
-        not measured); a `switch_at_s` outside the episode. Warned (refused
-        from C5): an explicit `threshold` on the step after an early-retreating
-        v2 policy -- the seam is the manifest's `at_s`, and that threshold is
-        not read. A `switch_at_s` on a v1 skill is refused: there is no
-        manifest to override.
+        A v2 switch supplies the seam instead of the following step's threshold.
+        Only v2 skills can override the switch time.
         """
         steps = spec["steps"]
         for index, step in enumerate(steps):
@@ -1271,6 +939,20 @@ class Move(base_job.BaseJob):
 
     def create_root(self, action_client, idx="1", goal=std_msgs.Empty(),
                     robot_name=None, **kwargs):
+        """Build the MoveBlend subtree for one chain request.
+
+        Validate the file, robot limits, and policy skills before dispatching a motion.
+
+        Args:
+            action_client (:class:`~rclpy.client.Client`): Arm command client.
+            idx (:obj:`str`): Key of the step in goal.
+            goal (:obj:`dict`): Grounding plan keyed by step index.
+            robot_name (:obj:`str` or None): Robot namespace for commands and blackboard keys.
+            kwargs: policy_action_client is required if the chain contains a policy step.
+
+        Returns:
+            :class:`~py_trees.behaviour.Behaviour` or None if this job does not build the step.
+        """
         step = goal[idx]
         if not self.acceptable_step(step):
             return None
@@ -1280,9 +962,7 @@ class Move(base_job.BaseJob):
         try:
             spec, resolved, facts = self.load_chain(path, robot_name, side)
         except (chain_spec.ChainSpecError, ChainJobError) as err:
-            # A chain file that does not validate is a typing mistake, and the
-            # answer to it is the sentence, not a stack trace or a tree that
-            # half-runs.
+            # Report invalid input before dispatching any step.
             self.refuse_chain(
                 "### the chain file cannot be run as written:\n###   {}"
                 .format(err),
@@ -1293,22 +973,7 @@ class Move(base_job.BaseJob):
                        if s["kind"] == "policy" and not facts.get(s["skill_id"])]
         if undescribed or (any(s["kind"] == "policy" for s in resolved)
                            and policy_action_client is None):
-            # A policy step nothing describes. `policy_action_client is None`
-            # was the whole guard before, and it could not fire on either tree:
-            # the client passed in is the ARM's own command service
-            # (`multi_dynamic_behavior_tree.py:545`), which cac serves whether
-            # or not a policy exists, and `create_client` returns an object
-            # regardless. MEASURED on the FR3 profile launched with
-            # `with_policy:=false`: the tree built the `MoveByPolicy` subtree
-            # and sent a policy goal into a graph with no policy_manager, where
-            # it waits instead of being refused.
-            #
-            # What decides it is whether a CONTAINER describes the skill --
-            # the same answer the hubs resolve from, and the same one
-            # `merge_chain.py` requires before it will drive a file
-            # (`open_skills`). Without it there is no episode length, no
-            # `end_handover` and no init pose, so the step could not be built
-            # correctly even if something did answer the goal.
+            # Refuse a policy step without skill facts before planning arm motions.
             self.refuse_chain(
                 "### the chain file cannot be run as written:\n"
                 "###   {}: no container describes {} -- this deployment serves "
@@ -1321,20 +986,9 @@ class Move(base_job.BaseJob):
                 task=spec.get("task"), steps=len(resolved))
             return None
 
-        # BEFORE the subtree is inserted, and byte-equal to what the driver
-        # prints for the same file: the first thing in either log is the same
-        # table, so the two runs can be diffed from their first line.
-        #
-        # The dispatch rule is written onto the HEADER line, never onto the
-        # `RESULT` line the compare scripts parse -- and only when it is NOT
-        # the driver's rule. A default run's table stays byte-equal to
-        # `merge_chain.py`'s for the same file (the property `describe` exists
-        # for, pinned by the suite); the run that no longer dispatches the way
-        # the driver does is the one that has something to declare.
+        # Print the chain description before inserting the subtree.
         dispatch_on_start = self.dispatch_on_start()
-        # [SEAM27] A hybrid file's table carries the rule and this arm's
-        # numbers; a joint file's is the call it always was, in the order it
-        # always was (its pacing is read below, after the table).
+        # Include the resolved pacing parameters for a hybrid chain.
         self._pacing = chain_spec.pacing_of(spec)
         profile = None
         if self._pacing == chain_spec.PACING_HYBRID:
@@ -1353,9 +1007,7 @@ class Move(base_job.BaseJob):
             head, _, rest = table.partition("\n")
             table = "{}   dispatch after the terminal (sequential baseline)\n{}" \
                 .format(head, rest)
-            # ONE line, at build time, in the log the run is read from: the
-            # reason a seam window in this run is 0.2-0.44 s wider than the
-            # same file's yesterday is a dispatch rule, not a slower robot.
+            # Log the dispatch rule used by this chain.
             self._node.get_logger().info(
                 "chain_job: dispatch after the terminal "
                 "(chain_dispatch_on_start=false): step N+1 is dispatched only "
@@ -1363,10 +1015,7 @@ class Move(base_job.BaseJob):
                 "dwell -- the sequential baseline")
         print(table)
         sys.stdout.flush()
-        # The table's warning line cannot name the number -- `chain_spec` has
-        # no container -- and the number is the whole question: it is the
-        # policy progress this retreat will wait for, however early the tree
-        # dispatches it. So it is said once here, where `facts` is in hand.
+        # Report the resolved handover threshold for the retreat.
         for index, step in enumerate(resolved):
             previous = resolved[index - 1] if index else None
             if (previous is None or previous["kind"] != "policy"
@@ -1397,17 +1046,12 @@ class Move(base_job.BaseJob):
         self._gripper_open = (None if gripper_open is None
                               else float(gripper_open))
 
-        # ONE pacing. The other driver plans each step from how far it travels
-        # and how fast the file asks it to go; a job that timed its steps its
-        # own way would plan a different T, and every claim would describe a
-        # different closure for the same file.
+        # Use the shared pacing calculation for the chain's timeouts.
         trace = self._traces.get(robot_name)
         if profile is None:
             args, scale = self.pacing_for(robot_name)
         origin = None if trace is None else trace.current_config()
-        # A pose of the wrong width is not a pose: `zip` would truncate it
-        # against the step's target and measure a distance over whichever
-        # joints happened to line up.
+        # Reject a pose of the wrong width before measuring joint travel.
         width = next((len(s["target"]) for s in resolved
                       if s.get("target") is not None), None)
         if origin is not None and width is not None and len(origin) != width:
@@ -1417,11 +1061,7 @@ class Move(base_job.BaseJob):
                 .format(len(origin), width))
             origin = None
         if origin is None:
-            # The arm's own pose is the origin of the FIRST step's distance,
-            # and the other driver reads it at the same moment
-            # (`merge_chain.run_chain`). Without it the first step is paced
-            # from its own target -- a distance of zero, so the floor -- and
-            # that is worth a line rather than a silently short first move.
+            # Measure the first step from the arm's current pose when available.
             first = next((s["target"] for s in resolved
                           if s.get("target") is not None), None)
             origin = list(first) if first is not None else []
@@ -1431,8 +1071,7 @@ class Move(base_job.BaseJob):
                 "step chains off the one before it and is unaffected.")
         paces = None
         if profile is not None:
-            # [SEAM27] The request's timeout is the fallback; the rule rides
-            # in the pace fields and trajectory_manager sets T at plan time.
+            # Send the fallback timeout and let the planner apply the pace fields.
             try:
                 self._timeouts, paces = chain_hybrid(
                     resolved, profile, scale, origin,
@@ -1463,39 +1102,11 @@ class Move(base_job.BaseJob):
     # Result
 
     def jaw_window(self, root):
-        """`(start, end, released_at)` -- the TRANSPORT, or `(None, None, None)`.
+        """Return the transport start, end, and release step for result reporting.
 
-        The stretch over which the jaws are asked to HOLD: from the end of the
-        LAST policy in the file to the instant the commanded jaw starts opening
-        for the release (`chain_spec.release_start`). A measured gripper that
-        will not reach its command in there is holding something; outside it a
-        gap is a jaw on its way somewhere, which is not the question.
-
-        The end used to be the release step's DISPATCH, and that stopped meaning
-        "the jaws are about to open" once a release could arm into the descent
-        (GRIPPER_INTO) and a prefetching chain could dispatch a step in the same
-        10 Hz tick the policy ended in: the window collapsed to under a
-        millisecond, no 100 Hz sample landed in it, and 04:01 printed
-        `held=unknown` for jaws that carried the cup (REAL_RUN_FOLLOWUPS #31,
-        JAW_VERDICT_REPORT). The command is what says when the jaws were told to
-        let go; the dispatch stays as the fallback for a trace that never shows
-        them opening.
-
-        `released_at` names the step that lets go (`chain_spec.releasing_step`):
-        the first later step whose gripper is at least half-way from the grip to
-        the open value. Not the first step that commands the jaws at all -- since
-        GRASP_EVENT that is often the retreat TIGHTENING the grip on what the
-        policy caught, and 05:23 printed `released_at=cu_above` for it. Where the
-        grip or the open value is unknown, the old rule stands: the first later
-        step that commands the jaws, dispatched after the policy ended.
-
-        The open value is the file's `gripper_open`; a file that declares none is
-        read at the command the policy STARTED from, when the jaws were open.
-
-        The same window the other driver takes (`merge_chain.verdict`), through
-        the same `chain_spec` functions over the same two stamps -- when the
-        policy's motion ended (`Move.MOVE.finished_at`), and the commanded jaw.
-        Reporting only: `post_tick` prints it and nothing reads it back.
+        Start at the final policy's completion. Use the commanded jaw trace to
+        find the opening time, or use the release step's dispatch time if needed.
+        Identify the release from the grip and open positions when they are known.
         """
         last = next((i for i in range(len(self._resolved) - 1, -1, -1)
                      if self._resolved[i]["kind"] == "policy"), None)
@@ -1541,14 +1152,9 @@ class Move(base_job.BaseJob):
         return start, end, released_at
 
     def jaw_verdict(self, root):
-        """`(held, jaw_gap, released_at)` for this run's `RESULT` line.
+        """Return the held verdict, jaw gap, and release step for the result line.
 
-        `n/a` when the file commands no gripper at all -- a robot without one
-        is a valid deployment, not a failed run. `None` (printed `unknown`)
-        when nothing published a column over the window, since `false` there
-        would say the jaws were empty and what happened is that nobody spoke.
-        The test itself is the shared one, so the two drivers' verdicts are one
-        function's output rather than two opinions.
+        Report n/a without a gripper command and unknown without a usable trace.
         """
         if not self._gripper_in_file:
             return "n/a", None, None
@@ -1563,32 +1169,9 @@ class Move(base_job.BaseJob):
         return held, gap, released_at
 
     def refuse_chain(self, message, task=None, steps=0):
-        """Refuse a chain out loud AND end the run: the reason, then `RESULT`.
-
-        Every layer under this one already answers a skill nothing serves. The
-        container describes one checkpoint and refuses any other id by name;
-        `policy_manager` turns that into `found: false` with the container and
-        the id in the reason (`_get_skill_callback`); `skill_facts` returns
-        None; and `chain_spec.resolve` or the guard above says which step of
-        which file cannot be built. What no layer did was END THE RUN: the job
-        returned None, `pre_tick_handler` dropped the goal, and the `RESULT`
-        line -- the one thing every driver of a chain file answers with -- was
-        never printed. Measured on Isaac (TREE2B5 §6c) and reproduced on a stub
-        (`phase1/stub_cube_like_unserved.yaml`): no RESULT, no seam, the arm at
-        park, and the run ending only on the caller's wall clock. On a robot
-        that is a typo parking the arm under a silent tree.
-
-        So a refusal reports itself as what it is -- a run in which none of the
-        file's steps ran -- through the same formatter a finished chain uses,
-        which is why `steps=0/{n}` and not a second kind of line. `held` is
-        `unknown` rather than `n/a`: nothing was driven, so nothing was
-        measured, and a refusal must not be able to look like a deployment
-        without a gripper.
-        """
+        """Log the refusal and emit one result line for a chain that cannot run."""
         self._node.get_logger().error(message)
-        # `_reported` guards the pair: `post_tick` prints at most one RESULT
-        # per chain and so does this, and a refused chain has no root for
-        # `post_tick` to read anyway.
+        # Report a refused chain only once.
         self._reported = True
         self._root = None
         line = chain_spec.run_result(task or "unknown", 0, int(steps or 0),
@@ -1598,13 +1181,10 @@ class Move(base_job.BaseJob):
         return line
 
     def post_tick(self):
-        """The `RESULT` line, once, when the chain stops running.
+        """Print the result once after the chain succeeds or fails.
 
-        The driver's formatter, so the fields compare -- the jaw verdict
-        included: the columns come from the deployment's own transport (the
-        mixer's `~/command_state` for what was commanded, `/joint_states` for
-        what the jaws did) and go through `chain_spec.jaws_held`, which is the
-        test the other driver makes.
+        Returns:
+            The formatted result line, or None while the chain is running or already reported.
         """
         root = self._root
         if root is None or self._reported:
@@ -1618,8 +1198,7 @@ class Move(base_job.BaseJob):
         try:
             held, gap, released_at = self.jaw_verdict(root)
         except Exception as exc:
-            # The verdict is one field of the line; the line itself says what
-            # the run did and must be printed either way.
+            # Report the chain result even when the gripper verdict is unknown.
             self._node.get_logger().warning(
                 "chain_job: the jaw verdict could not be taken [{}]".format(exc))
             held, gap, released_at = None, None, None

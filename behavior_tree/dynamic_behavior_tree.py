@@ -31,25 +31,12 @@ from behavior_tree import decorators
 from behavior_tree.utils.validation_utils import collect_blend_validation, validate_goal
 from py_trees_ros.subscribers import ToBlackboard
 
-# How often the tree ticks, in hertz, when the launch file does not say.
-#
-# Named rather than written into the parameter list below so the default and the
-# guard can be read without constructing the node, which needs a ROS graph. The
-# rate is not a detail: at every boundary the mixer does NOT overlap, one tick
-# period is the dead time between the two motions.
+# Default tick rate in Hz. It also sets the delay at a sequential boundary.
 DEFAULT_TICK_FREQUENCY = 10.0
 
 
 def tick_period(frequency, owner="dynamic_behavior_tree"):
-    """The loop period for a requested tick rate, or a refusal.
-
-    A non-positive rate has no period. Falling back to a default instead of
-    refusing would run the tree at a rate nobody asked for, and the resulting
-    dead time would look like a mixer problem.
-
-    `owner` names the tree in the refusal, so the multi-arm tree keeps saying
-    which of the two it is.
-    """
+    """Convert a positive tick rate in Hz to a ROS duration."""
     frequency = float(frequency)
     if frequency <= 0.0:
         raise RuntimeError("{} frequency must be positive".format(owner))
@@ -57,18 +44,7 @@ def tick_period(frequency, owner="dynamic_behavior_tree"):
 
 
 def apply_log_level(node, wanted):
-    """Set py_trees' verbosity from a node's `log_level`, and say what it is.
-
-    Both entry points used to set DEBUG unconditionally, before any node
-    existed. At 50 Hz that is the whole tick trace and the whole ASCII display
-    fifty times a second: 83 MB and 1,566,288 lines for one 26 s chain,
-    measured -- which also makes anything that greps the log while it grows
-    quadratic. A run that wants the trace asks for it by name.
-
-    An unknown name is refused to INFO rather than silently ignored: a run
-    started with `log_level:=DEBGU` that quietly logged nothing extra would be
-    debugged twice.
-    """
+    """Apply the node's py_trees log level. Reject an unknown name."""
     name = str(wanted or "INFO").upper()
     level = getattr(py_trees.logging.Level, name, None)
     if level is None:
@@ -165,19 +141,12 @@ class SplinteredReality(Node):
                 ("grasp_offset_z", Parameter.Type.DOUBLE),
                 ("top_offset_z", Parameter.Type.DOUBLE),
                 ("frequency", DEFAULT_TICK_FREQUENCY),
-                # Overlap knobs, read live by MoveBlend through
-                # `self._node.get_parameter(...)`. Undeclared here until now,
-                # so on this tree -- the one FR3 and OM-X run --
-                # the lookup raised, MoveBlend swallowed it and every chain was
-                # strictly sequential no matter what the yaml said.
                 ("overlap_progress_threshold", 1.0),
                 ("overlap_dispatch_on_start", False),
                 ]
         )
 
-        # Optional waypoints for policy deploys. Fall back to init_config in the
-        # jobs when not provided, so sim yamls that don't declare them still
-        # launch cleanly.
+        # Declare optional real-robot waypoints. The jobs use init_config when absent.
         from rcl_interfaces.msg import ParameterDescriptor
         self.declare_parameter(
             "pre_init_config",
@@ -195,12 +164,7 @@ class SplinteredReality(Node):
             ParameterDescriptor(dynamic_typing=True),
         )
 
-        # The bounds a chain file is validated against, and the composition the
-        # mixer is running. Optional in the same way and for the same reason:
-        # a deployment that runs no chain file sets none of them, and
-        # `chain_job` is the only thing that reads them -- it refuses rather
-        # than guesses when they are absent, since a built-in table would check
-        # one robot's pose against another robot's limits.
+        # Read optional joint and gripper limits and mixer composition for chain validation.
         self.declare_parameter(
             "joint_limit_lower",
             None,
@@ -222,19 +186,7 @@ class SplinteredReality(Node):
             ParameterDescriptor(dynamic_typing=True),
         )
 
-        # How a chain file's steps are PACED, and by which names the arm is
-        # read. Optional in the same way as the bounds above: a deployment that
-        # runs no chain file states none of them, and `chain_job` falls back to
-        # the other driver's own defaults (`chain_spec.PacingArgs`) so that a
-        # run which states them hands ONE set of numbers to both drivers.
-        # `timeout_scale` is the arm client's -- it divides the requested
-        # timeout by it -- and `chain_joints` / `gripper_joint` are the mixer's
-        # own column names, needed to read `/joint_states` by name rather than
-        # by position.
-        # py_trees' own verbosity. DEBUG was set unconditionally by both
-        # entry points, and at 50 Hz that is the whole tick trace and the whole
-        # ASCII display fifty times a second -- 83 MB and 1,566,288 lines for
-        # one 26 s chain, measured. A run that wants the trace asks for it.
+        # Use the configured joint order and timeout scale for chain pacing.
         self.declare_parameters(
             namespace="",
             parameters=[
@@ -270,7 +222,6 @@ class SplinteredReality(Node):
         self.tree.add_post_tick_handler(self.post_tick_handler)
         self.initComms()
 
-        # Convert the requested tick frequency into a stable loop period.
         self.frequency = float(self.get_parameter("frequency").value)
         self.tick_period = tick_period(self.frequency)
         
@@ -553,14 +504,7 @@ class SplinteredReality(Node):
                         
             if job.status == py_trees.common.Status.SUCCESS or job.status == py_trees.common.Status.FAILURE or job.status == py_trees.common.Status.INVALID:
                 console.loginfo(f"{job.name}: post_tick_handler finished [{job.status}]")
-                # BEFORE the prune, and before `current_job` is dropped: a job
-                # that answers for its own run answers here, while its subtree
-                # is still in the tree. `chain_job` prints the `RESULT` line
-                # this way -- the one line that says what the run did, in the
-                # chain driver's own format, and the only thing a comparison of
-                # the two drivers has to read from the tree's log. Jobs that
-                # define no `post_tick` are untouched, which is all of them but
-                # that one.
+                # Run the job's result hook before removing its completed subtree.
                 for handler in self.jobs:
                     reporter = getattr(handler, "post_tick", None)
                     if not callable(reporter):
@@ -568,8 +512,7 @@ class SplinteredReality(Node):
                     try:
                         reporter()
                     except Exception as exc:
-                        # A job that cannot summarise itself must not take the
-                        # tree down on the way out of a finished run.
+                        # Log a result-reporting error and continue cleaning up the finished subtree.
                         console.logwarn(
                             f"{getattr(handler, 'name', handler)}: post_tick "
                             f"raised [{exc}]")
@@ -634,8 +577,6 @@ def main(args=None):
     else:
         topic_list = load_topic_list(args.topic_json)
 
-    # TODO: import a list of jobs from a json file or ROS parameter server.
-    # Keep the default job on the top
     splintered_reality = SplinteredReality(jobs=['jobs.pick_job.Move',
                                                  'jobs.place_job.Move',
                                                  'jobs.move_policy_job.Move',

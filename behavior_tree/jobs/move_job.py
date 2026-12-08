@@ -116,11 +116,10 @@ class Move(base_job.BaseJob):
             return StepValidationResult.NOT_APPLICABLE
 
     def incoming(self, msg):
-        """
-        Incoming goal callback.
+        """Store the plan when it contains a move this job handles.
 
         Args:
-            msg (:class:`~std_msgs.Empty`): incoming goal message
+            msg (:class:`~std_msgs.msg.String`): Grounding message with a JSON plan in data.
         """
         if self.goal:
             self._node.get_logger().error("MOVE: rejecting new goal, previous still in the pipeline")
@@ -135,14 +134,21 @@ class Move(base_job.BaseJob):
                     break
 
     def create_root(self, action_client, idx="1", goal=std_msgs.Empty(), robot_name=None, **kwargs):
-        """
-        Create the job subtree based on the incoming goal specification.
+        """Build a joint, pose-based, or policy-backed move subtree.
+
+        A policy move uses the skill's trained start pose when one is available.
+
+        The approach carries the skill's initial gripper target when the skill supplies it.
 
         Args:
-            goal (:class:`~std_msgs.msg.Empty`): incoming goal specification
+            action_client (:class:`~rclpy.client.Client`): Arm command client.
+            idx (:obj:`str`): Key of the step in goal.
+            goal (:obj:`dict`): Grounding plan keyed by step index.
+            robot_name (:obj:`str` or None): Robot namespace for commands and blackboard keys.
+            kwargs: TF buffer and other tree resources for the selected motion.
 
         Returns:
-           :class:`~py_trees.behaviour.Behaviour`: subtree root
+            :class:`~py_trees.behaviour.Behaviour` or None if this job does not build the step.
         """
         # Check if the step is acceptable
         if not self.acceptable_step(goal[idx]):
@@ -165,12 +171,9 @@ class Move(base_job.BaseJob):
         blackboard.register_key(key="init_config", access=py_trees.common.Access.READ)
 
         if goal[idx].get("implementation") == "policy":
-            # Real-deploy: wrap the learned policy with joint-space waypoints.
-            # Sandwich: pre_init -> init -> policy -> init -> place -> open -> init -> pre_init -> home
-            # The policy deposits the object, then the arm places/retreats home.
+            # Run the configured approach, policy, placement, and return waypoints.
             init_config = blackboard.init_config
-            # [C3] A v2 skill is read from its manifest (the tree's
-            # `policy_registry`), a v1 one from get_skill, as before.
+            # Load v2 facts from the manifest and other skill facts from the service.
             skill_registry_utils.configure_from_node(self._node)
             pre_init_config = self._read_optional_config(robot_name, "pre_init_config")
             if pre_init_config is None:
@@ -185,36 +188,13 @@ class Move(base_job.BaseJob):
             s_pre_init_1 = MoveJoint.MOVEJ(name="PreInit", action_client=action_client,
                                            action_goal=pre_init_config, robot_name=robot_name)
 
-            # Send the approach to the SKILL's trained start pose, not the arm's
-            # generic init_config, when the registry knows one.
-            #
-            # Otherwise the arm is moved twice: here to the arm's init_config,
-            # and then again by the executor's blocking 4-second pre-move to the
-            # skill's. The second of those is dead time by construction -- it
-            # runs inside the policy goal, so by the time it finishes the arm has
-            # stopped and there is nothing left for the mixer to blend the policy
-            # into. Approaching the right pose here is what makes the executor's
-            # `init_pose_policy: expect` correct, and that pair is what removes
-            # the 4 s.
-            #
-            # Falls back to init_config whenever the registry cannot answer (cac
-            # not installed, unknown skill, a dual-arm skill), so this is inert
-            # rather than wrong when it does not apply.
+            # Approach the skill's trained start pose when available. Otherwise use init_config.
             approach_config = skill_init_config(
                 goal[idx].get("skill_id"), arm_dof=len(init_config)
             )
             if approach_config is None:
                 approach_config = init_config
-            # And the gripper the skill declares, carried through this same
-            # motion so the jaws are AT the policy's start value when the seam
-            # opens. Without it the policy begins from whatever the jaws were
-            # last left at -- the difference between starting a grasp holding
-            # something and starting it empty -- since nothing else sends it.
-            #
-            # None whenever the skill declares no column beyond the arm, or the
-            # registry cannot answer: the command then omits the gripper
-            # entirely, which is how a motion says it has no intent for the
-            # jaws rather than commanding them to stay put.
+            # Carry the skill's initial gripper target during the approach when it is defined.
             approach_gripper = skill_init_gripper(
                 goal[idx].get("skill_id"), arm_dof=len(init_config)
             )
@@ -226,9 +206,7 @@ class Move(base_job.BaseJob):
             policy_goal = goal[idx]
             facts = skill_facts(goal[idx].get("skill_id"))
             if isinstance(facts, dict) and facts.get("kind") == "v2":
-                # [C3] The manifest edition this tree read: the runner refuses
-                # another. This sequence dispatches by its overlap threshold,
-                # not by the manifest's switch, so no switch is passed.
+                # Pass the manifest digest. This sequence uses its overlap settings for dispatch.
                 if facts.get("error"):
                     raise RuntimeError("move_job: [{}] is a v2 skill whose "
                                        "manifest does not load: {}".format(
@@ -249,11 +227,7 @@ class Move(base_job.BaseJob):
                                            action_goal=pre_init_config, robot_name=robot_name)
             s_home = MoveJoint.MOVEJ(name="Home", action_client=action_client,
                                      action_goal=home_config, robot_name=robot_name)
-            # The seam this whole effort is about is inside this sequence --
-            # s_init_1 -> policy -> s_init_2 -- so it has to be the overlapping
-            # kind. The gripper op in the middle is not overlappable and stays a
-            # strict barrier on its own, which is the behaviour that must not
-            # change: opening before the arm arrives drops the object.
+            # Allow overlap into and out of the policy. The separate gripper release is a barrier.
             wrapped = _move_sequence("MovePolicy", [
                 s_pre_init_1, s_init_1, policy,
                 s_init_2, s_place, s_open, s_init_3, s_pre_init_2, s_home,
@@ -302,12 +276,7 @@ class Move(base_job.BaseJob):
                                   action_goal={'pose': "Plan"+idx+"/grasp_top_pose"},
                                   robot_name=robot_name)
 
-        # Open the gripper up front, not mid-chain: it is empty during the pick
-        # approach and usually already open (the robot starts open and a place
-        # leaves it open), so opening here is a harmless no-op that would only
-        # force a stop if left between Top2 and Approach. Up front it lets
-        # Top1->Top2->Approach blend as one descent; Close still breaks the chain
-        # so the grasp pose is reached exactly before the gripper closes.
+        # Open the gripper before the pick approach so it does not split the motion chain.
         pick = _move_sequence("MovePick",
             [pose_est1, s_move12, s_move10, s_move11, s_move13, s_move14, s_move15])
 
@@ -337,8 +306,7 @@ class Move(base_job.BaseJob):
                                  action_goal={'pose': "Plan"+idx+"/place_top_pose"},
                                  robot_name=robot_name)
         
-        # Overlap runs within the place chain: Top1->Top2->Approach blends, and
-        # Top->Init blends; the gripper Open breaks the chain at the release.
+        # Blend approach and retreat motions on either side of the gripper release.
         place = _move_sequence("MovePlace",
             [pose_est2, s_move20, s_move21, s_move22, s_move23, s_move24, s_init3])
         

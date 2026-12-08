@@ -14,37 +14,23 @@ DUAL_ARM_ROBOTS = {"left_arm", "right_arm"}
 
 
 class Move(base_job.BaseJob):
-    """
-    Job handler for a single dual-arm policy execution step.
+    """Run one policy for both arms.
 
-    Unlike dual_move_job (which runs an independent per-arm chain under a
-    parallel composite), this job triggers ONE dual policy node as a single
-    multi-robot step: it calls the shared ``dual_arm_client/command`` service
-    and reads ``dual/goal_status`` back. No per-arm controller switching is
-    performed (ffw_bg2 publishes to broadcasters directly).
-
-    Grounding step schema::
-
-        {
-          "primitive_action": "dual_policy_execute",
-          "robot": ["left_arm", "right_arm"],
-          "policy_name": "<dual skill_id>",
-          "timeout_sec": 30.0
-        }
+    A dual_policy_execute step names left_arm and right_arm, one policy_name,
+    and an optional timeout_sec.
     """
 
     def __init__(self, node):
         super(Move, self).__init__(node)
 
     def acceptable_step(self, step):
-        """
-        Check whether this job should accept a grounding step for this primitive action.
+        """Check whether this job handles a dual_policy_execute step.
 
         Args:
-            step (:obj:`dict`): one grounding step from the incoming goal.
+            step (:obj:`dict`): One step from the grounding plan.
 
         Returns:
-            :obj:`bool`: whether this job can take ownership of the step.
+            :obj:`bool`: Whether the action and two-robot requirement match.
         """
         # Check if the primitive action is dual_policy_execute
         if step.get("primitive_action") != "dual_policy_execute":
@@ -58,23 +44,21 @@ class Move(base_job.BaseJob):
             return True
 
     def validate_step(self, step):
-        """
-        Validate whether an acceptable dual policy step is well-formed enough to
-        keep the overall goal.
+        """Validate the policy inputs and robot assignments.
+
+        Supply policy_name and both arm names.
 
         Args:
-            step (:obj:`dict`): one grounding step from the incoming goal.
+            step (:obj:`dict`): One step from the grounding plan.
 
         Returns:
-            :class:`StepValidationResult`: whether this step should be accepted
-            for this job, rejected as malformed, or ignored as not acceptable.
+            :class:`StepValidationResult`: Accept, reject, or ignore the step for this job.
         """
         # Ignore steps that are not dual policy executions.
         if step.get("primitive_action") != "dual_policy_execute":
             return StepValidationResult.NOT_APPLICABLE
 
-        # The action matches: accept only if a policy is named and both arms are
-        # requested, otherwise the step is malformed and rejects the goal.
+        # Require a policy name and both arms for a dual-arm step.
         if bool(step.get("policy_name")) and (
             set(make_string_list(step.get("robot", []))) == DUAL_ARM_ROBOTS
         ):
@@ -83,11 +67,10 @@ class Move(base_job.BaseJob):
             return StepValidationResult.REJECT_GOAL
 
     def incoming(self, msg):
-        """
-        Incoming goal callback.
+        """Store the plan when this job can handle a step and no goal is pending.
 
         Args:
-            msg (:class:`~std_msgs.Empty`): incoming goal message
+            msg (:class:`~std_msgs.msg.String`): Grounding message with a JSON plan in data.
         """
         if self.goal:
             self._node.get_logger().error(
@@ -111,33 +94,23 @@ class Move(base_job.BaseJob):
         robot_names=None,
         **kwargs,
     ):
-        """
-        Create the job subtree based on the incoming goal specification.
-
-        Called by multi_dynamic_behavior_tree's pre_tick_handler with the
-        MULTI-robot signature (``action_client`` is a ``{robot_name: client}``
-        mapping and ``robot_names`` is a list) because this step names two
-        robots. The per-arm clients are intentionally ignored: a single dual
-        policy node is triggered through the dual service client, which is
-        plumbed in via the ``dual_action_client`` kwarg.
+        """Build one policy behavior for both arms.
 
         Args:
-            action_client (:obj:`dict`): per-arm command clients (ignored).
-            idx (:obj:`str`): step index in the grounding plan.
-            goal (:obj:`dict`): full grounding plan.
-            robot_names ([:obj:`str`]): requested robot names (ignored).
-            dual_action_client (:class:`~rclpy.client.Client`): dual service
-                client on ``dual_arm_client/command`` (required, via kwargs).
+            action_client (:obj:`dict`): Per-arm clients passed by the multi-robot tree.
+            idx (:obj:`str`): Key of the step in goal.
+            goal (:obj:`dict`): Grounding plan keyed by step index.
+            robot_names (:obj:`list` or None): Robot names supplied by the multi-robot tree.
+            kwargs: policy_action_client holds the shared policy command client.
 
         Returns:
-           :class:`~py_trees.behaviour.Behaviour`: subtree root
+            :class:`~py_trees.behaviour.Behaviour` or None if this job does not build the step.
         """
         # Check if the step is acceptable
         if not self.acceptable_step(goal[idx]):
             return None
 
-        # Dual-arm policy goals are dispatched through the central policy
-        # manager, not the dual_arm_client/command service.
+        # Send the dual-arm policy through the supplied policy command client.
         policy_action_client = kwargs.get("policy_action_client")
         if policy_action_client is None:
             self._node.get_logger().error(

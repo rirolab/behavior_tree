@@ -25,15 +25,13 @@ BLACKBOARD_PARAMETER_BLACKLIST = [
 
 
 class BaseJob(object):
-    """
-    A job handler that instantiates a subtree for scanning to be executed by
-    a behaviour tree.
-    """
+    """Base class for a job that builds a behavior subtree from a grounding plan."""
 
     def __init__(self, node):
-        """
-        Tune into a channel for incoming goal requests. This is a simple
-        subscriber here but more typically would be a service or action interface.
+        """Subscribe to grounding requests for this job.
+
+        Args:
+            node (:class:`~rclpy.node.Node`): Tree node that owns the subscription.
         """
         self._node: Node = node
         self._grounding_channel = "symbol_grounding"
@@ -47,15 +45,14 @@ class BaseJob(object):
         self.blackboard = py_trees.blackboard.Client()
 
     def check_grounding(self, step, num_robot_required):
-        """
-        Check whether this job should accept a grounding step for the tree robots.
+        """Check robot names and the required robot count.
 
         Args:
-            step (:obj:`dict`): one grounding step from the incoming goal.
-            num_robot_required (:obj:`int`): number of robots required for this job.
+            step (:obj:`dict`): One step from the grounding plan.
+            num_robot_required (:obj:`int`): Number of robots needed for the job.
 
         Returns:
-            :obj:`bool`: whether this job can handle the grounding step.
+            :obj:`bool`: Whether the robot assignment is valid.
         """
 
         bt_robot_names = getattr(self._node, "robot_names", [])
@@ -104,20 +101,21 @@ class BaseJob(object):
                 return len(grounding_robot_names) == num_robot_required
 
     def check_robot_count(self, step, num_robot_required):
-        """
-        Check only the job-specific robot-count requirements for one grounding step.
+        """Check the number of robots requested for this step.
+
+        The tree checks robot names separately.
 
         Args:
-            step (:obj:`dict`): one grounding step from the incoming goal.
+            step (:obj:`dict`): One step from the grounding plan.
+            num_robot_required (:obj:`int`): Number of robots needed for the job.
 
         Returns:
-            :obj:`bool`: whether this job can handle the grounding step shape.
+            :obj:`bool`: Whether the request has the required count.
         """
         bt_robot_names = getattr(self._node, "robot_names", [])
         grounding_robot_names = make_string_list(step.get("robot"))
 
-        # Accept an omitted robot field only for single-robot jobs when the tree
-        # is single-robot or does not declare robot names at all.
+        # Allow a missing robot field when the job and tree each use one robot.
         if not grounding_robot_names:
             return num_robot_required == 1 and len(bt_robot_names) <= 1
 
@@ -186,20 +184,14 @@ class BaseJob(object):
                 )
 
     def _read_optional_config(self, robot_name, key):
-        """
-        Read an optional joint-config parameter from a robot's blackboard namespace.
-
-        Optional real-deploy waypoints (``pre_init_config``, ``place_config``,
-        ``home_config``) are loaded by :meth:`init_blackboard_parameters` when
-        present in the yaml. Sim configs may omit them, so missing/None values
-        are returned as :obj:`None` rather than raising.
+        """Read an optional parameter from the robot's blackboard.
 
         Args:
-            robot_name (:obj:`str`): robot namespace (``None`` for single-arm).
-            key (:obj:`str`): parameter/blackboard key to read.
+            robot_name (:obj:`str` or None): Robot namespace, or None for the global namespace.
+            key (:obj:`str`): Blackboard key to read.
 
         Returns:
-            the parameter value, or :obj:`None` if it was not provided.
+            The parameter value, or None if the key is absent or unset.
         """
         blackboard = py_trees.blackboard.Client(namespace=robot_name)
         blackboard.register_key(key=key, access=py_trees.common.Access.READ)
@@ -210,11 +202,7 @@ class BaseJob(object):
         if value is None:
             return None
         if isinstance(value, str):
-            # A yaml that writes a list as a string still reads as a list --
-            # `"[0.1, 0.2]"` is how several profiles state a waypoint. Parsed
-            # as a LITERAL, not evaluated: a parameter whose value is a plain
-            # name ("gripper_r_joint1", a joint) is a name, and `eval` raised
-            # `NameError` on it rather than handing it back.
+            # Read YAML list values encoded as strings with literal_eval.
             try:
                 value = ast.literal_eval(value)
             except (ValueError, SyntaxError):
@@ -223,20 +211,14 @@ class BaseJob(object):
 
     @property
     def goal(self):
-        """
-        Getter for the variable indicating whether or not a goal has recently been received
-        but not yet handled. It simply makes sure it is wrapped with the appropriate locking.
-        """
+        """Read the pending goal under its lock."""
         with self._lock:
             g = copy.copy(self._goal) or self._goal
         return g
 
     @goal.setter
     def goal(self, value):
-        """
-        Setter for the variable indicating whether or not a goal has recently been received
-        but not yet handled. It simply makes sure it is wrapped with the appropriate locking.
-        """
+        """Update the pending goal under its lock."""
         with self._lock:
             self._goal = value
 
@@ -246,11 +228,10 @@ class BaseJob(object):
             self.incoming(msg)
 
     def incoming(self, msg):
-        """
-        Incoming goal callback.
+        """Store a nonempty grounding plan when no goal is pending.
 
         Args:
-            msg (:class:`~std_msgs.Empty`): incoming goal message
+            msg (:class:`~std_msgs.msg.String`): Grounding message with a JSON plan in data.
         """
         if self.goal:
             self._node.get_logger().error("JOB: rejecting new goal, previous still in the pipeline")
@@ -262,13 +243,15 @@ class BaseJob(object):
 
     @staticmethod
     def create_root(node, action_client, idx="1", goal=std_msgs.Empty(), **kwargs):
-        """
-        Create the job subtree based on the incoming goal specification.
+        """Build the subtree for one grounding step.
 
         Args:
-            goal (:class:`~std_msgs.msg.Empty`): incoming goal specification
+            node (:class:`~rclpy.node.Node`): Tree node that owns the job.
+            action_client (:class:`~rclpy.client.Client`): Robot command client.
+            idx (:obj:`str`): Key of the requested step.
+            goal (:obj:`dict`): Grounding plan keyed by step index.
 
         Returns:
-           :class:`~py_trees.behaviour.Behaviour`: subtree root
+            :class:`~py_trees.behaviour.Behaviour` or None if this job does not build the step.
         """
         return None

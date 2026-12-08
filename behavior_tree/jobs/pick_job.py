@@ -19,28 +19,21 @@ from behavior_tree.subtrees import MoveJoint, MovePose, Gripper, Policy, WorldMo
 
 
 class Move(base_job.BaseJob):
-    """
-    A job handler that instantiates a subtree for scanning to be executed by
-    a behaviour tree.
-    """
+    """Build the subtree for a pick step."""
 
     def __init__(self, node):
-        """
-        Tune into a channel for incoming goal requests. This is a simple
-        subscriber here but more typically would be a service or action interface.
-        """
+        """Subscribe to grounding requests through BaseJob."""
         super(Move, self).__init__(node)
         self.init_blackboard_parameters()
 
     def acceptable_step(self, step):
-        """
-        Check whether this job should accept a grounding step for this primitive action.
+        """Check whether this job handles the pick step.
 
         Args:
-            step (:obj:`dict`): one grounding step from the incoming goal.
+            step (:obj:`dict`): One step from the grounding plan.
 
         Returns:
-            :obj:`bool`: whether this job can take ownership of the step.
+            :obj:`bool`: Whether the action and robot count match this job.
         """
         # Check if the primitive action is pick
         if step.get("primitive_action") != "pick":
@@ -54,16 +47,15 @@ class Move(base_job.BaseJob):
             return True
 
     def validate_step(self, step):
-        """
-        Validate whether an acceptable pick step is well-formed enough to keep
-        the overall goal.
+        """Validate the pick step.
+
+        A policy pick needs a skill_id. A pose-based pick needs an object or obj.
 
         Args:
-            step (:obj:`dict`): one grounding step from the incoming goal.
+            step (:obj:`dict`): One step from the grounding plan.
 
         Returns:
-            :class:`StepValidationResult`: whether this step should be accepted
-            for this job, rejected as malformed, or ignored as not acceptable.
+            :class:`StepValidationResult`: Accept, reject, or ignore the step for this job.
         """
         # Check if the step has the required parameters for pick
         if self.acceptable_step(step):
@@ -80,11 +72,10 @@ class Move(base_job.BaseJob):
             return StepValidationResult.NOT_APPLICABLE
 
     def incoming(self, msg):
-        """
-        Incoming goal callback.
+        """Store the plan if it contains a step for this job and no goal is pending.
 
         Args:
-            msg (:class:`~std_msgs.Empty`): incoming goal message
+            msg (:class:`~std_msgs.msg.String`): Grounding message with a JSON plan in data.
         """
         if self.goal:
             self._node.get_logger().error("pick_job: rejecting new goal, previous still in the pipeline")
@@ -106,14 +97,19 @@ class Move(base_job.BaseJob):
         robot_name=None,
         **kwargs,
     ):
-        """
-        Create the job subtree based on the incoming goal specification.
+        """Build a subtree for one pick step.
+
+        A policy pick uses the arm command client and the robot's approach waypoints.
 
         Args:
-            goal (:class:`~std_msgs.msg.Empty`): incoming goal specification
+            action_client (:class:`~rclpy.client.Client`): Arm command client.
+            idx (:obj:`str`): Key of the step in goal.
+            goal (:obj:`dict`): Grounding plan keyed by step index.
+            robot_name (:obj:`str` or None): Robot namespace for commands and blackboard keys.
+            kwargs: tf_buffer is used for pose-based picks.
 
         Returns:
-           :class:`~py_trees.behaviour.Behaviour`: subtree root
+            :class:`~py_trees.behaviour.Behaviour` or None if this job does not build the step.
         """
         # Check if the step is acceptable
         if not self.acceptable_step(goal[idx]):
@@ -137,10 +133,7 @@ class Move(base_job.BaseJob):
             sys.exit()
 
         if goal[idx].get("implementation") == "policy":
-            # Real-deploy: wrap the learned pick policy with joint-space waypoints
-            # (pre_init -> init -> policy -> return) instead of pose-estimated
-            # MoveP approaches, which are unreliable before a learned policy on
-            # the real robot.
+            # Use configured approach and return waypoints for a real-robot pick policy.
             init_config = blackboard.init_config
             pre_init_config = self._read_optional_config(robot_name, "pre_init_config")
             if pre_init_config is None:

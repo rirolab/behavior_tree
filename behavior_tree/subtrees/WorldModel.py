@@ -25,16 +25,15 @@ from riro_srvs.srv import StringInt, StringPose
 
 
 class REMOVE(py_trees.behaviour.Behaviour):
-    """
-    Remove an object from the world model.
-
-    Note that this behaviour will return with
-    :attr:`~py_trees.common.Status.SUCCESS`. It will also send a clearing
-    command to the robot if it is cancelled or interrupted by a higher
-    priority behaviour.
-    """
+    """Remove the named object through the world model service."""
 
     def __init__(self, name, action_goal=None):
+        """Configure removal of one object from the world model.
+
+        Args:
+            name (:obj:`str`): Behavior name.
+            action_goal (:obj:`dict`): Removal request with the object's obj_name.
+        """
         super(REMOVE, self).__init__(name=name)
 
         self.action_goal   = action_goal
@@ -89,17 +88,21 @@ class REMOVE(py_trees.behaviour.Behaviour):
 
 
 class POSE_ESTIMATOR(py_trees.behaviour.Behaviour):
-    """
-    Obtain the target object
-
-    Note that this behaviour will return with
-    :attr:`~py_trees.common.Status.SUCCESS`. It will also send a clearing
-    command to the robot if it is cancelled or interrupted by a higher
-    priority behaviour.
-    """
+    """Compute grasp and placement poses from world model service responses."""
 
     def __init__(self, name, object_dict=None, en_random=False, en_close_pose=False,
                     **kwargs):
+        """Configure pose estimation for a grasp and optional placement.
+
+        Transform the service poses into each requested arm's base frame.
+
+        Args:
+            name (:obj:`str`): Prefix for the poses written to each robot's blackboard.
+            object_dict (:obj:`dict`): Target object and optional destination with its offset.
+            en_random (:obj:`bool`): Request random placement poses.
+            en_close_pose (:obj:`bool`): Request the close-pose service for placing.
+            kwargs: Shared tf_buffer and either robot_name or robot_names.
+        """
         super(POSE_ESTIMATOR, self).__init__(name=name)
 
         self.object_dict   = object_dict
@@ -135,8 +138,7 @@ class POSE_ESTIMATOR(py_trees.behaviour.Behaviour):
         self._close_pose_srv_channel = global_parameters["close_pose_srv_channel"].value
         self._world_frame = global_parameters["world_frame"].value
 
-        # Get robot-specific parameters from each namespace; fall back to global
-        # names only when this instance is configured without a robot namespace.
+        # Use global parameters only when the robot namespace is absent.
         self._arm_base_frames = dict()
         self.grasp_offset_z_by_robot = dict()
         self.top_offset_z_by_robot = dict()

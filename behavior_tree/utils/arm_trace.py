@@ -29,8 +29,7 @@ from collections import deque
 from sensor_msgs.msg import JointState
 
 
-# Two traces per run at 100 Hz: ~2 minutes each, which is longer than any chain
-# in this workspace and still a fixed bound on a tree that never restarts.
+# Limit each 100 Hz trace to about two minutes.
 TRACE_SAMPLES = 12000
 
 

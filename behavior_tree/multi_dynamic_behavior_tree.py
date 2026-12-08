@@ -64,13 +64,7 @@ def create_root(robot_names):
         topic_name="symbol_grounding",
     )
 
-    # Define goal state per robot in blackboard.
-    #
-    # arm_client publishes one goal-status channel per goal channel
-    # ("{robot}/arm_client/{arm,gripper}/goal_status") rather than a single one,
-    # because under overlap the arm and the gripper are driven independently:
-    # retiring an outgoing arm motion must not take the incoming motion's hold
-    # on the gripper down with it. Move.MOVE reads "{robot}/{channel}/goal_*".
+    # Read command status per robot and channel for goal ID matching.
     status_nodes = []
     for robot_name in robot_names:
         for goal_channel in ["arm", "gripper"]:
@@ -98,28 +92,7 @@ def create_root(robot_names):
             )
         )
 
-        # A policy's goal status and progress are NOT fed here. Both used to be:
-        # `single_policy_client/goal_status` into the plain arm keys, and slot
-        # b's progress into a `policy/progress` key of its own. Both were
-        # statements about a deployment with one policy container. A slot-mode
-        # policy is reported by the CONTAINER on whichever slot the mixer
-        # granted it (`policy_slot_node.py`, `mixer_slot.py`), and cac
-        # publishes nothing for it at all
-        # (`_policy_manager_client.py`) -- so the first fed a channel nobody
-        # writes and the second read slot b whether or not the policy was in
-        # it. MOVEBYPOLICY is now a slot-matching Move.MOVE and finds itself in
-        # the slot feeds below, the same way a streamed primitive does.
-
-        # The terminal ledger, one per robot and NOT per slot -- which is the
-        # whole of its point. A slot topic carries one (goal id, status) at a
-        # time and its next occupant overwrites the last one's result, so a
-        # terminal published there is only read if the tree happens to tick
-        # inside the gap. Every producer on this arm -- the arm client for its
-        # own motions and for a policy no container accepted, the policy
-        # container for a policy it did -- sends ITS terminals here keyed by
-        # goal id, one per goal, and the behaviour below merges them rather
-        # than replacing, since no single array is the whole truth. First
-        # write wins there, and entries age by when they ARRIVED here.
+        # Keep a terminal ledger per robot so results outlive their mixer slots.
         status_nodes.append(
             Terminals2Blackboard.ToBlackboard(
                 name=f"{robot_name}_Terminals2BB",
@@ -128,18 +101,7 @@ def create_root(robot_names):
             )
         )
 
-        # Under overlap, arm motions stream through two mixer slots (a, b), and
-        # each slot reports its own goal id, status, and progress. A slot says
-        # who is in it NOW and how far along -- ACCEPTED or EXECUTING -- and is
-        # not where a result is read (the terminal contract, cac
-        # `_stream_client`): a motion's result is in the ledger above, which
-        # `Move.current_goal_status` reads first. The one terminal a slot still
-        # carries is a tracking-loss ABORTED, sent once by the arm client on
-        # the tick it gives the motion up, and the ledger has that one too. So
-        # the slot feeds answer "what is running and how far along", and the
-        # ledger answers "did mine finish". The MOVE behaviours still find
-        # themselves by matching their goal id against a slot, which is what
-        # supplies progress and handover.
+        # Read arm motion and single-arm policy state from each mixer slot.
         for slot in ["a", "b"]:
             prefix = f"{robot_name}/stream/{slot}"
             status_nodes.append(
@@ -165,13 +127,7 @@ def create_root(robot_names):
                     qos_profile=py_trees_ros.utilities.qos_profile_unlatched(),
                 )
             )
-            # And the producer's own "ready to be handed over from", beside its
-            # progress rather than folded into it: a progress held back until a
-            # producer was ready would misreport where its motion is, and the
-            # mixer opens its seam on that number. Only a producer that HAS a
-            # predicate publishes here -- a policy container does, a planned
-            # trajectory does not -- so this key is often absent, and the
-            # behaviour reading it treats absence as "no answer", not "no".
+            # Read the producer's handover flag separately from motion progress.
             status_nodes.append(
                 ToBlackboard(
                     name=f"{robot_name}_arm_{slot}_Handover2BB",
@@ -184,10 +140,7 @@ def create_root(robot_names):
                 )
             )
 
-    # Single dual-arm policy node publishes one goal-status channel
-    # ("dual_arm_client/goal_status"), read into the shared "dual/goal_id" /
-    # "dual/goal_status" keys consumed by PolicyDual.MOVEBYPOLICYDUAL. Not
-    # per-robot: one 16-dim policy owns both arms, so there is one goal.
+    # Read the dual-arm policy's single status feed into the shared dual namespace.
     dual_status_node = ToBlackboard(
         name="dual_Status2BB",
         topic_name="dual_arm_client/goal_status",
@@ -246,50 +199,22 @@ class MultiSplinteredReality(SplinteredReality):
             "close_pose_srv_channel": "/get_object_close_pose",
             "world_frame": "world",
             "frequency": DEFAULT_TICK_FREQUENCY,
-            # How far into an arm motion the next one is dispatched, as a
-            # fraction of progress (0..1); 1.0 is strict sequential. Read live
-            # by MoveBlend and pushed to each arm's mixer by
-            # _sync_mixer_threshold. Declared explicitly rather than left to
-            # automatically_declare_parameters_from_overrides, which only
-            # covers it when a yaml happens to set it -- and a
-            # `ros2 param set /tree overlap_progress_threshold` on a run that
-            # did not is how overlap gets turned on.
             "overlap_progress_threshold": 1.0,
-            # See MoveBlend: dispatch the next motion when the previous
-            # one starts moving, instead of when it reaches the threshold.
-            # Declared here so it always exists for `ros2 param set`, whether or
-            # not a launch file overrides it.
             "overlap_dispatch_on_start": False,
-            # The composition the arm mixers are configured for. `chain_job`
-            # READS it and refuses a chain file that asks for another one; it
-            # never sets it -- a tree that reconfigured a mixer out of a task
-            # file would change how every other producer on that arm is
-            # composed, for the rest of the session. Empty is "this deployment
-            # does not mirror it here", and the job then says so and runs.
-            "mixer_composition": "",
-            # py_trees' verbosity, which was DEBUG unconditionally in `main`.
-            # See `apply_log_level`: at 50 Hz DEBUG is 83 MB of tick trace per
-            # chain, and nothing in a real run reads it.
+            "mixer_composition": "",  # Empty skips the composition check.
             "log_level": "INFO",
         }
         for name, value in defaults.items():
             if not self.has_parameter(name):
                 self.declare_parameter(name, value)
 
-        # Store robot names and validate them. 
-        # Raise an exception if any are invalid.
+        # Validate the configured robot names before creating the tree.
         self.apply_log_level()
 
         self.robot_names = make_string_list(self.get_parameter("robot").value)
         validate_robot_names(self.robot_names, self.get_parameters_by_prefix("").keys())
 
-        # Single source of truth for where overlap starts: this node's
-        # `overlap_progress_threshold` (owned by the tree, read live by
-        # MoveBlend). Each arm mixer needs the same value on its own
-        # `progress_threshold`, but a node cannot read another node's
-        # parameters, so the tree pushes it to the mixers whenever it changes
-        # (see _sync_mixer_threshold, called each tick). Set /tree
-        # overlap_progress_threshold and the mixers follow -- no separate set.
+        # Mirror the tree's overlap threshold into each mixer.
         self._mixer_param_clients = {
             robot: self.create_client(
                 SetParameters, f"/{robot}/overlap_mixer/set_parameters")
@@ -316,9 +241,7 @@ class MultiSplinteredReality(SplinteredReality):
         self.tree.add_post_tick_handler(self.post_tick_handler)
         self.initComms()
 
-        # Convert the requested tick frequency into a stable loop period, through
-        # the same helper the single-arm tree uses: two copies of the guard is
-        # how the two trees come to tick at different rates for the same yaml.
+        # Use the same tick-rate validation as the single-arm tree.
         self.frequency = float(self.get_parameter("frequency").value)
         self.tick_period = tick_period(self.frequency,
                                        owner="multi_dynamic_behavior_tree")
@@ -334,9 +257,9 @@ class MultiSplinteredReality(SplinteredReality):
                 )(self)
             )
         self.current_job = None
-        # Route identified requests once, then acknowledge their admission to the BT.
+        # Track request IDs and pass accepted stops to the next tree tick.
         self._grounding_requests = {}
-        self._grounding_stop_requested = False
+        self._symbol_grounding_stop_requested = False
         self._grounding_ack = self.create_publisher(String, "symbol_grounding/ack", 10)
         self._grounding_sub = self.create_subscription(
             String, "symbol_grounding", self.receive_grounding_request, 10)
@@ -383,7 +306,8 @@ class MultiSplinteredReality(SplinteredReality):
                 status = "busy"
                 if is_stop or (not self.busy() and all(job.goal is None for job in self.jobs)):
                     if is_stop:
-                        self._grounding_stop_requested = True
+                        # Signal the next tree tick and clear pending goals.
+                        self._symbol_grounding_stop_requested = True
                         for job in self.jobs:
                             job.goal = None
                     else:
@@ -398,13 +322,7 @@ class MultiSplinteredReality(SplinteredReality):
             {"request_id": request_id, "status": status, "reason": reason})))
 
     def wait_for_arm_client(self, client, service_name):
-        """Wait up to `arm_client_wait` for one arm client, saying so as it goes.
-
-        In slices rather than one long block, so a stack that is still booting
-        prints progress instead of looking hung: the failure this replaces was
-        silent to anyone watching the launch, since the tree's traceback
-        scrolled past under the controllers' own startup chatter.
-        """
+        """Wait for an arm client up to arm_client_wait and log delayed startup."""
         deadline = time.time() + self._arm_client_wait
         said = False
         while time.time() < deadline:
@@ -431,9 +349,7 @@ class MultiSplinteredReality(SplinteredReality):
             depth=10,
         )
 
-        # How long to wait for the arm clients, in seconds. A parameter and not
-        # a constant: a stub comes up in a second and a real bringup takes
-        # tens, and the right answer is the deployment's.
+        # Read the maximum arm-client startup wait in seconds.
         if not self.has_parameter("arm_client_wait"):
             self.declare_parameter("arm_client_wait", 90.0)
         self._arm_client_wait = float(
@@ -448,17 +364,7 @@ class MultiSplinteredReality(SplinteredReality):
                 service_name,
                 qos_profile=qos_profile,
             )
-            # As long as the ROBOT takes to come up, not 3 seconds. The tree
-            # used to wait 3 s and raise -- with a message that says "waiting
-            # again..." while doing no such thing -- so a tree started in the
-            # SAME launch as its arm clients died whenever the robot's own
-            # bringup was slower than that. On the FR3 in MuJoCo it always is:
-            # `franka_overlap.launch.py bringup:=true with_bt:=true` starts
-            # MuJoCo, ros2_control and two controllers before cac advertises,
-            # about 30 s, and the tree was dead long before. That made
-            # `with_bt:=true` -- the profile's own path -- unusable, and the
-            # only reason it never showed is that every measured run so far
-            # started the tree as a separate process after readiness.
+            # Wait for the arm command service before building tasks for that robot.
             waited = self.wait_for_arm_client(client, service_name)
             if not waited:
                 raise exceptions.TimedOutError(
@@ -470,36 +376,15 @@ class MultiSplinteredReality(SplinteredReality):
                 )
             self.action_clients[robot_name] = client
 
-        # Single dual-arm policy client. A dual_policy_execute step triggers ONE
-        # dual policy node (not the per-arm arm_client clients above) through
-        # this shared "dual_arm_client/command" service.
+        # Create a shared command client for a dual-arm policy.
         self.dual_action_client = self.create_client(
             StringGoalStatus,
             "dual_arm_client/command",
             qos_profile=qos_profile,
         )
 
-        # Central policy manager command client. ALL policy-related jobs
-        # (single, dual, parallel) dispatch through "/policy_manager/command"
-        # instead of the per-arm / dual command services. PM only relays
-        # commands; goal_status is still published by the routed executor
-        # ITSELF on its existing "{robot}/arm_client/goal_status" /
-        # "dual_arm_client/goal_status" topic, so the existing ToBlackboard
-        # wiring stays unchanged.
-        #
-        # NOTHING SERVES THIS NAME. policy_manager's request service is
-        # "/policy_manager/request" (policy_manager.py `request_service_name`),
-        # and it REFUSES a request carrying no
-        # `policy_manager_result_shm_name` -- the shared-memory buffer the
-        # policy's samples come back in, which complex_action_client allocates
-        # per request (`_policy_manager_client._send_policy_manager_request`).
-        # A tree calling policy_manager directly has no such buffer to name, so
-        # the right destination for a policy step is the arm's own command
-        # service: cac's `moveByPolicy` handler allocates the buffer, calls
-        # policy_manager, and keeps controller ownership
-        # (`_action_server.py` -> `_move_by_policy`). Kept here, unused by the
-        # single-robot path below, because the dual and parallel policy jobs
-        # still ask for it by name and rewiring them is their owner's call.
+        # Expose the policy command client used by the dual and parallel jobs.
+        # Single-arm policy jobs use their arm's command service.
         self.policy_action_client = self.create_client(
             StringGoalStatus,
             "/policy_manager/command",
@@ -515,13 +400,7 @@ class MultiSplinteredReality(SplinteredReality):
         )
 
     def _sync_mixer_threshold(self):
-        """Push overlap_progress_threshold onto each arm mixer's
-        progress_threshold, so the tree parameter is the single source of truth.
-
-        Only pushes on change, and only marks a value pushed once a mixer's
-        service was actually ready -- so it retries harmlessly until the mixers
-        come up, then goes quiet.
-        """
+        """Send a changed overlap threshold when a mixer service is ready."""
         if not self.has_parameter("overlap_progress_threshold"):
             return
         value = float(self.get_parameter("overlap_progress_threshold").value)
@@ -616,24 +495,11 @@ class MultiSplinteredReality(SplinteredReality):
                             tf_buffer=self.tf_buffer,
                             rec_topic_list=self.rec_topic_list,
                             robot_name=requested_robot_names[0],
-                            # THIS arm's command service, not the central one
-                            # above: a policy step is a motion on one arm, and
-                            # the node that turns `moveByPolicy` into a running
-                            # policy is that arm's client (it allocates the
-                            # result buffer, calls policy_manager, and holds the
-                            # controller). The container then reports the motion
-                            # on whichever mixer slot it claimed, which is what
-                            # `Move.MOVE`'s slot matching already reads --
-                            # `move_job`'s own policy branch has passed this
-                            # client since before the central one existed.
-                            policy_action_client=self.action_clients[
-                                requested_robot_names[0]],
+                            # Use the arm client to allocate the policy result buffer and route the command.
+                            policy_action_client=self.action_clients[requested_robot_names[0]],
                         )
 
-                    # Case: multi-robot step -> pass a mapping of robot_name to client.
-                    # The dual policy client is passed alongside for jobs that
-                    # trigger a single dual node (dual_policy_job); jobs that use
-                    # the per-arm clients simply absorb it via **kwargs.
+                    # Pass the per-arm clients and shared policy clients to multi-robot jobs.
                     else:
                         job_root = job.create_root(
                             {
@@ -687,19 +553,8 @@ class MultiSplinteredReality(SplinteredReality):
                         job.goal = None
                     return
 
-            # Chain all accepted step subtrees into one task sequence.
-            #
-            # An MoveBlend, because THIS is the barrier that makes a
-            # `primitive -> policy -> primitive` chain stop at every seam: each
-            # step is its own subtree, so overlapping within a step (which
-            # move_job already does) never reaches across one. Each step root
-            # reports its current child's progress upward, so this can start the
-            # next step while the current one is still finishing and let the
-            # mixer blend them.
-            #
-            # Inert until `overlap_progress_threshold` drops below 1.0: at 1.0
-            # it dispatches the next step only once the current one has
-            # succeeded, which is exactly Sequence(memory=True).
+            # Wrap job steps in MoveBlend to allow overlap across step boundaries.
+            # With early dispatch off, a threshold of 1.0 runs steps sequentially.
             task = MoveBlend(
                 name="Task",
                 threshold_param=OVERLAP_THRESHOLD_PARAM,
@@ -757,8 +612,6 @@ def main(args=None):
             "jobs.pick_job.Move",
             "jobs.place_job.Move",
             "jobs.move_job.Move",
-            # The chain file, driven by the tree exactly as
-            # `docs/overlap/harness/merge_chain.py` drives it.
             "jobs.chain_job.Move",
             "jobs.gripper_job.Move",
             "jobs.policy_job.Move",

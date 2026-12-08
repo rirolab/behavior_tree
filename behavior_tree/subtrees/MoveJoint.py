@@ -20,28 +20,20 @@ class MOVEJ(Move.MOVE):
     def __init__(self, name, action_client, action_goal=None, timeout=2.0,
                  robot_name=None, gripper=None, gripper_ramp_param=None,
                  claim=None, wait_until_done=False):
-        """
+        """Configure an absolute joint move.
+
+        The arm client appends the optional gripper target as a separate trajectory column.
+
         Args:
-            gripper: a gripper position to carry through this motion's own
-                trajectory, or None for no gripper intent at all. Not part of
-                ``action_goal``: the goal is the chain the planner plans, and
-                this is a column the planner does not own, so it travels beside
-                it and cac appends it (``_append_passthrough_columns``). None
-                means the column is OMITTED, which is how a motion says it has
-                nothing to say about the jaws (rule i) -- not the same as
-                sending their current position, which two live sources cannot
-                tell from a deliberate "stay open".
-            gripper_ramp_param: the node parameter holding the fraction of this
-                motion by which a carried gripper must have arrived -- this
-                motion's own out-seam. Read live, since the composite that
-                chains this motion reads the same parameter live and the two
-                must not overlap at two numbers.
-            claim: this motion's own request fields -- see ``Move.MOVE``. A
-                chain file's step states its seam here
-                (``claim_progress_threshold``), the step after a policy adds
-                ``plan_from_arm``, and a step whose file names a ramp states
-                that too, which is why the claim is merged after the value
-                ``gripper_ramp_param`` produces.
+            name (:obj:`str`): Behavior name.
+            action_client (:class:`~rclpy.client.Client`): Robot command client.
+            action_goal (:obj:`list`): Target joint positions in controller order.
+            timeout (:obj:`float` or callable): Command timeout in seconds.
+            robot_name (:obj:`str` or None): Optional robot namespace for commands and blackboard keys.
+            gripper (:obj:`float` or None): Optional gripper target to carry with the arm trajectory.
+            gripper_ramp_param (:obj:`str` or None): Live parameter for the gripper ramp fraction.
+            claim (:obj:`dict` or None): Optional mixer fields for the move.
+            wait_until_done (:obj:`bool`): Disable the elapsed-time watchdog when true.
         """
         super(MOVEJ, self).__init__(name=name,
                                    action_client=action_client,
@@ -54,18 +46,10 @@ class MOVEJ(Move.MOVE):
         self.logger.debug("%s.__init__()" % self.__class__.__name__)
 
     def gripper_ramp_fraction(self):
-        """The fraction of this motion by which a carried gripper must be there.
+        """Read the fraction of motion allowed for a carried gripper to reach its target.
 
-        This motion's out-seam. A column shaped over the whole motion has
-        delivered only s(threshold) of its target when the seam opens, which is
-        a gripper visibly not yet where the policy about to take over was
-        trained to find it. Stated as a fraction rather than in seconds since
-        the planned duration is trajectory_manager's answer, not the tree's.
-
-        None with no node, no named parameter, or a value that is not a fraction
-        -- and the ramp then defaults to the whole motion, which is what every
-        motion did before the key existed and is the right answer at threshold
-        1.0 anyway.
+        Return None when the parameter is absent or outside (0, 1]. The ramp then
+        uses the full motion.
         """
         if self._node is None or self.gripper_ramp_param is None:
             return None

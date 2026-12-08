@@ -34,15 +34,19 @@ def get_filenumber(data_path, prefix="temp"):
 
 
 class ROSBAG(py_trees.behaviour.Behaviour):
-    """
-    Note that this behaviour will return with
-    :attr:`~py_trees.common.Status.SUCCESS`. It will also send a clearing
-    command to the robot if it is cancelled or interrupted by a higher
-    priority behaviour.
-    """
+    """Start a recording process and stop its children on termination."""
 
     def __init__(self, name, action_goal=None,
                  filename=None, controller_ns="", topic_list=None):
+        """Configure the recorder for a set of ROS topics.
+
+        Args:
+            name (:obj:`str`): Behavior name.
+            action_goal: Optional value stored with the behavior.
+            filename (:obj:`str` or None): Output path, or None to choose a numbered filename.
+            controller_ns (:obj:`str`): Controller namespace stored with the behavior.
+            topic_list: Topic arguments passed to the recorder.
+        """
         super(ROSBAG, self).__init__(name=name)
 
         self.action_goal   = action_goal

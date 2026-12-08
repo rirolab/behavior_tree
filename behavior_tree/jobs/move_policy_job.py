@@ -28,8 +28,13 @@ class Move(base_job.BaseJob):
         self.init_blackboard_parameters()
 
     def acceptable_step(self, step):
-        """
-        Check whether this job should accept a grounding step.
+        """Check whether this job handles the policy-backed move step.
+
+        Args:
+            step (:obj:`dict`): One step from the grounding plan.
+
+        Returns:
+            :obj:`bool`: Whether the action, implementation, and robot count match.
         """
         # Route only explicit policy-backed object moves through this job.
         if step.get("primitive_action") != "move_policy":
@@ -43,8 +48,13 @@ class Move(base_job.BaseJob):
             return True
 
     def validate_step(self, step):
-        """
-        Validate whether an acceptable step is well-formed enough to keep the goal.
+        """Check the object, destination, and policy fields used by this move.
+
+        Args:
+            step (:obj:`dict`): One step from the grounding plan.
+
+        Returns:
+            :class:`StepValidationResult`: Accept, reject, or ignore the step for this job.
         """
         # Check if the step has object/destination fields and optional policy skill ids.
         if self.acceptable_step(step):
@@ -67,8 +77,10 @@ class Move(base_job.BaseJob):
             return StepValidationResult.NOT_APPLICABLE
 
     def incoming(self, msg):
-        """
-        Incoming goal callback.
+        """Store a plan with a policy-backed move when no goal is pending.
+
+        Args:
+            msg (:class:`~std_msgs.msg.String`): Grounding message with a JSON plan in data.
         """
         # Store the full grounding goal only when this job owns at least one step.
         if self.goal:
@@ -84,8 +96,17 @@ class Move(base_job.BaseJob):
                     break
 
     def create_root(self, action_client, idx="1", goal=std_msgs.Empty(), robot_name=None, **kwargs):
-        """
-        Create the job subtree based on the incoming goal specification.
+        """Build the policy-backed pick approach and its move steps.
+
+        Args:
+            action_client (:class:`~rclpy.client.Client`): Arm command client.
+            idx (:obj:`str`): Key of the step in goal.
+            goal (:obj:`dict`): Grounding plan keyed by step index.
+            robot_name (:obj:`str` or None): Robot namespace for commands and blackboard keys.
+            kwargs: Tree resources used during pose estimation.
+
+        Returns:
+            :class:`~py_trees.behaviour.Behaviour` or None if this job does not build the step.
         """
         # Check if the step is acceptable before building the subtree.
         if not self.acceptable_step(goal[idx]):

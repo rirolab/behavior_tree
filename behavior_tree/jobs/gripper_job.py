@@ -69,11 +69,10 @@ class Move(base_job.BaseJob):
             return StepValidationResult.NOT_APPLICABLE
 
     def incoming(self, msg):
-        """
-        Incoming goal callback.
+        """Store a plan with a gripper action when no goal is pending.
 
         Args:
-            msg (:class:`~std_msgs.Empty`): incoming goal message
+            msg (:class:`~std_msgs.msg.String`): Grounding message with a JSON plan in data.
         """
         if self.goal:
             self._node.get_logger().error("gripper_job: rejecting new goal, previous still in the pipeline")
@@ -96,14 +95,19 @@ class Move(base_job.BaseJob):
         robot_name=None,
         **kwargs,
     ):
-        """
-        Create the job subtree based on the incoming goal specification.
+        """Build the gripper subtree for one grounding step.
+
+        Attach the motion child when rec_topic_list is None.
 
         Args:
-            goal (:class:`~std_msgs.msg.Empty`): incoming goal specification
+            action_client (:class:`~rclpy.client.Client`): Arm command client.
+            idx (:obj:`str`): Key of the step in goal.
+            goal (:obj:`dict`): Grounding plan keyed by step index.
+            rec_topic_list (:obj:`list` or None): Topic recording option from the tree.
+            robot_name (:obj:`str` or None): Robot namespace for commands and blackboard keys.
 
         Returns:
-           :class:`~py_trees.behaviour.Behaviour`: subtree root
+            :class:`~py_trees.behaviour.Behaviour` or None if this job does not build the step.
         """
         # Check if the step is acceptable
         if not self.acceptable_step(goal[idx]):
