@@ -761,10 +761,6 @@ def main(args=None):
             # `docs/overlap/harness/merge_chain.py` drives it.
             "jobs.chain_job.Move",
             "jobs.gripper_job.Move",
-            # Dispatch articulated-object tasks through the same CAC command clients.
-            "jobs.appliance_open_job.Move",
-            "jobs.appliance_place_job.Move",
-            "jobs.appliance_close_job.Move",
             "jobs.policy_job.Move",
             "jobs.dual_move_job.Move",
             "jobs.dual_policy_job.Move",

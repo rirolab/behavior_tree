@@ -167,7 +167,7 @@ class SplinteredReality(Node):
                 ("frequency", DEFAULT_TICK_FREQUENCY),
                 # Overlap knobs, read live by MoveBlend through
                 # `self._node.get_parameter(...)`. Undeclared here until now,
-                # so on this tree -- the one FR3, OM-X and RoboCerebra run --
+                # so on this tree -- the one FR3 and OM-X run --
                 # the lookup raised, MoveBlend swallowed it and every chain was
                 # strictly sequential no matter what the yaml said.
                 ("overlap_progress_threshold", 1.0),
@@ -645,7 +645,6 @@ def main(args=None):
                                                  ## ## 'jobs.jog_job.Move',
                                                  'jobs.gripper_job.Move',
                                                  'jobs.policy_job.Move',
-                                                 'jobs.robocerebra_policy_job.Move',
                                                  ## ## 'jobs.slide_job.Move',
                                                  ## ## 'jobs.attach_job.Move',
                                                  ## ## 'jobs.touch_job.Move'
